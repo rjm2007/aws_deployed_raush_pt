@@ -699,6 +699,17 @@ async def update_lead_status(request: Request):
 # ENDPOINT: VAPI WEBHOOK (end-of-call fallback)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# End reasons where the patient was never really reached → the lead stays in_progress so the
+# scheduler retries (max 3 attempts). Every other end reason goes to manual_follow_up.
+_NOT_REACHED_REASONS = {"customer-did-not-answer", "customer-busy", "silence-timed-out", "voicemail", ""}
+
+
+def _not_reached(ended_reason: str) -> bool:
+    r = (ended_reason or "").strip().lower()
+    return (r in _NOT_REACHED_REASONS or "failed-to-connect" in r
+            or r.startswith("call.start.error") or r.startswith("call-start-error"))
+
+
 @router.post("/vapi-webhook", summary="VAPI end-of-call webhook (fallback lead updater)")
 async def vapi_webhook(request: Request):
     """
@@ -942,8 +953,8 @@ async def vapi_webhook(request: Request):
                 logger.info("[%s] vapi-webhook voicemail note saved lead_id=%s status=%s ok=%s",
                             rid, lead_id, current_qs, ok)
 
-        # If already in a terminal state, just log the call
-        if current_qs in ("complete", "not_interested", "follow_up", "manual_follow_up"):
+        # If already in a terminal state (or booked), just log the call — never downgrade it
+        if current_qs in ("complete", "not_interested", "follow_up", "manual_follow_up") or current_outcome == "booked":
             logger.info("[%s] vapi-webhook — lead already %s, inserting call_log only", rid, current_qs)
             if decision["mode"] == "flag":
                 old_notes = (lead.get("notes") or "").strip()
@@ -969,18 +980,33 @@ async def vapi_webhook(request: Request):
         old_attempts = lead.get("call_attempts") or 0
         new_attempts = old_attempts + 1
 
-        if ended_reason in ("customer-did-not-answer", "silence-timed-out"):
-            queue_status = "in_progress" if new_attempts < 3 else "manual_follow_up"
-            lead_outcome = "no_answer"
-        elif ended_reason in ("customer-ended-call", "assistant-ended-call") or "forwarded" in ended_reason:
-            # Forwarded = handed to the front desk: staff follow up, never re-dial
+        # A slot was read back (create_appointment_v2 CONFIRM FIRST) but never confirmed: staff call back.
+        pending = None
+        try:
+            from app.api.booking_v2 import pending_confirm_for  # lazy: avoid import cycles
+            pending = pending_confirm_for(lead_id)
+        except Exception as _pe:
+            logger.warning("[%s] vapi-webhook pending-confirm lookup error: %s", rid, _pe)
+
+        if pending:
             queue_status = "manual_follow_up"
             lead_outcome = "manual"
-        else:
+            logger.info("[%s] vapi-webhook pending confirm lead_id=%s pid=%s %s %s -> manual_follow_up",
+                        rid, lead_id, pending["clinician_id"], pending["date"], pending["time"])
+        elif _not_reached(ended_reason):
+            # Nobody really talked to us: retry (scheduler re-dials in_progress) up to 3 attempts
             queue_status = "in_progress" if new_attempts < 3 else "manual_follow_up"
             lead_outcome = "no_answer"
+        else:
+            # Any connected call that ended without a tool update (hang-up, forwarded, max duration,
+            # pipeline error mid-call, ...): staff follow up, never re-dial
+            queue_status = "manual_follow_up"
+            lead_outcome = "manual"
 
         fallback_note = f"[auto-fallback] {vm_note}" if is_voicemail else f"[auto-fallback] {ended_reason}"
+        if pending:
+            fallback_note = (f"{fallback_note}. picked {pending['clinician']} {pending['date']} "
+                             f"{pending['time']}, never confirmed")
         update_metadata = None
         if decision["mode"] == "apply":
             queue_status = decision["data"]["queue_status"]

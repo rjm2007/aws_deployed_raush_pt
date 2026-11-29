@@ -97,6 +97,26 @@ def _take_confirm(key: tuple, confirmed: bool) -> bool:
     return False
 
 
+# Spoken clinician name per pending confirm (same key), only so the end-of-call webhook can write a useful note.
+_PENDING_LABELS: dict[tuple, str] = {}
+
+
+def pending_confirm_for(lead_id) -> dict | None:
+    """Latest unconfirmed pick for this lead (read-only: never consumes or refreshes the confirm).
+    Returns {"clinician_id", "clinician", "date", "time", "start_min"} or None. Used by /vapi-webhook."""
+    if not lead_id:
+        return None
+    now = time.monotonic()
+    hits = [(ts, k) for k, ts in list(_PENDING_CONFIRMS.items())
+            if k and str(k[0]).lower() == str(lead_id).strip().lower() and now - ts <= CONFIRM_TTL_SECONDS]
+    if not hits:
+        return None
+    _, k = max(hits, key=lambda h: h[0])
+    _, pid, date_s, start_min = k
+    return {"clinician_id": pid, "clinician": _PENDING_LABELS.get(k) or f"clinician {pid}",
+            "date": date_s, "time": format_12hr(start_min // 60, start_min % 60), "start_min": start_min}
+
+
 # ─── shared parsing ──────────────────────────────────────────────────────────
 
 async def _parse(request: Request) -> tuple[dict, str | None, dict]:
@@ -607,6 +627,9 @@ async def create_appointment_v2(request: Request):
             # ── 2b. Confirm gate: nothing is booked until a second call with confirmed=true for this exact slot ──
             confirm_key = (lead_id or e164, pid, date_s, start_min)
             if not _take_confirm(confirm_key, _is_true(args.get("confirmed"))):
+                _PENDING_LABELS[confirm_key] = provider
+                for _k in [k for k in _PENDING_LABELS if k not in _PENDING_CONFIRMS]:
+                    _PENDING_LABELS.pop(_k, None)
                 logger.info("[%s] v2/create CONFIRM FIRST pid=%s %s %02d:%02d confirmed_arg=%s",
                             rid, pid, date_s, t[0], t[1], args.get("confirmed"))
                 when = f"{spoken_day(date_s)} at {format_12hr(*t)}"
@@ -670,6 +693,7 @@ async def create_appointment_v2(request: Request):
                 return build_vapi_response(tool_call_id, "I'm having a little trouble finishing the booking. Tell the caller the front desk will call them right back to confirm. Do not say it is booked.")
             tebra_id = result["appointment_id"]
             _PENDING_CONFIRMS.pop(confirm_key, None)
+            _PENDING_LABELS.pop(confirm_key, None)
             logger.info("[%s] v2/create BOOKED tebra=%s patient=%s(created=%s) pid=%s %s %02d:%02d %smin",
                         rid, tebra_id, patient_id, pat["created"], pid, date_s, t[0], t[1], vt["minutes"])
 
