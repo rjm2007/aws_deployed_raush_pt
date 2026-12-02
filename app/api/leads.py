@@ -37,9 +37,10 @@ from app.utils.parser import (
 from app.services.twilio_service import twilio_send_sms
 from app.services.appointment_sms_service import build_appointment_sms, flush_pending_for_call
 from app.utils.names import clean_person_name
-from app.utils.time_utils import callback_time_to_utc_iso
+from app.utils.time_utils import callback_time_to_utc_iso, la_to_utc
 from app.utils.call_outcome import decide_lead_update, extract_call_outcome
 from app.services import booking_v2_service
+from app.api import booking_v2_inbound as inbound_v2
 
 router = APIRouter(tags=["Leads"])
 
@@ -340,6 +341,19 @@ async def _fetch_upcoming_appointments_by_phone(phone_variants: list[str]) -> li
     return []
 
 
+def _late_mark(appt: dict) -> str:
+    """Late-change marker for the next visit (12-hour rule; same helper as v2 inbound lookup). Clinic time -> UTC."""
+    try:
+        h, m = map(int, appt["time"].split(":"))
+        start = la_to_utc(str(appt["date"]), h, m)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return ""
+    if not inbound_v2.is_late_change(start, inbound_v2._now_utc()):
+        return ""
+    return (inbound_v2.LATE_MARK
+            + "; call inbound_lookup_appointments_v2 before any transfer or callback about it")
+
+
 def _format_time_hm(raw) -> str | None:
     if raw is None:
         return None
@@ -474,7 +488,7 @@ async def inbound_caller_lookup(request: Request):
         message = (
             f"Returning caller {first_name or ''}.".strip()
             + f" Upcoming visit on {next_appt['date']} at {next_appt['time']} "
-            + f"at {next_appt.get('location') or 'the clinic'}."
+            + f"at {next_appt.get('location') or 'the clinic'}{_late_mark(next_appt)}."
         )
     elif primary_lead:
         parts = [f"Caller is likely {first_name or 'a known lead'}, who sent us an inquiry"]

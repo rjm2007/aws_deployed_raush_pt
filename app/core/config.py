@@ -165,6 +165,9 @@ V2_EARLIEST_BOOKING_DATE = os.getenv("V2_EARLIEST_BOOKING_DATE", "").strip()
 V2_IDEMPOTENCY_MINUTES   = 10
 # Phones that never get SMS (test numbers)
 TEST_PHONE_PREFIXES      = ("+1555",)
+# Late-change rule (client): a visit starting within this many hours can't be moved or cancelled by the
+# AI; staff handle it (late charges apply). 0 = off (rollback switch).
+LATE_CHANGE_HOURS        = float(os.getenv("LATE_CHANGE_HOURS") or "12")
 
 # Nearest other clinics (Tebra location ID -> closest first). Used when a service (pelvic health)
 # has nobody at the lead's clinic. Rough driving distance: DP->LN ~6 mi, FF(Laguna Hills)->MV ~5 mi.

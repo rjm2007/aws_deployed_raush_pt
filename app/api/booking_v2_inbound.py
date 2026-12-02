@@ -24,6 +24,7 @@ from fastapi import APIRouter, Request
 
 from app.core.config import (
     FRONT_DESK_PHONE,
+    LATE_CHANGE_HOURS,
     SUPABASE_PRACTICE_ID,
     TEBRA_INBOUND_APPOINTMENTS_WINDOW_DAYS,
     TEST_PHONE_PREFIXES,
@@ -108,6 +109,36 @@ def _is_upcoming(start_utc: datetime | None) -> bool:
     return bool(start_utc) and start_utc > _now_utc()
 
 
+def is_late_change(start_utc: datetime | None, now_utc: datetime, hours: float | None = None) -> bool:
+    """Client rule: a visit starting within LATE_CHANGE_HOURS (12h00 counts) can't be moved or cancelled by the AI."""
+    hours = LATE_CHANGE_HOURS if hours is None else hours
+    return bool(start_utc) and start_utc - now_utc <= timedelta(hours=hours)
+
+
+# Marks a late visit in the lookup lists (this tool and inbound-caller-lookup)
+LATE_MARK = " - LATE: starts within 12 hours, can't be moved or cancelled by phone"
+
+
+def late_change_reply(action: str, when: str, tid) -> str:
+    """Pure: the tool reply when a move ("move") or cancel ("cancel") hits the late-change rule (copied into mocks)."""
+    cancel = action == "cancel"
+    return (
+        f"LATE CHANGE: not changed. Their {when} appointment starts within 12 hours, so it can't be "
+        f"{'cancelled' if cancel else 'moved'} by phone. Say: \"I'm sorry, but changes aren't permitted within 12 hours "
+        "of your appointment start time, because that time was reserved exclusively for you, and late change or "
+        "cancellation charges will apply. You're welcome to keep your appointment, or our front desk can help you with "
+        f"a late {'cancellation' if cancel else 'change'}.\" Then offer: keep it, or the front desk (transfer during "
+        "phone hours, otherwise a callback). Do not look for new times, do not call reschedule_appointment_v2 or "
+        "cancel_appointment_v2 for this visit again, never say it was moved or cancelled, and never waive or promise "
+        "to waive the charge. At the end call update_inbound_status with crm_status manual_follow_up and a summary "
+        f"starting \"LATE CHANGE: wants to {'cancel' if cancel else 'move'} {when}\". "
+        f"[ids (do not read aloud): tebra_id:{tid} late=yes]")
+
+
+def _when_of(parts: tuple[str, int] | None) -> str:
+    return f"{spoken_day(parts[0])} at {format_12hr(parts[1] // 60, parts[1] % 60)}" if parts else "upcoming"
+
+
 def _split_name(raw) -> tuple[str, str] | None:
     parts = str(raw or "").split()
     return (parts[0], " ".join(parts[1:])) if len(parts) >= 2 else None
@@ -182,7 +213,8 @@ def _where(ref: dict | None, location_id, fallback: str | None = None) -> str:
 def _lookup_line(i: int, a: dict) -> str:
     when = f"{spoken_day(a['date'])} at {format_12hr(a['start_min'] // 60, a['start_min'] % 60)}" \
         if a.get("start_min") is not None else f"{a['date']} at {a.get('time_12') or '?'}"
-    return f"({i}) {when} with {a['clinician']} at our {a['clinic']} clinic ({VISIT_TYPES[a['visit_type']]['label']})"
+    late = LATE_MARK if a.get("late") else ""
+    return f"({i}) {when} with {a['clinician']} at our {a['clinic']} clinic ({VISIT_TYPES[a['visit_type']]['label']}){late}"
 
 
 def _lookup_ids(i: int, a: dict) -> str:
@@ -195,6 +227,8 @@ def _lookup_ids(i: int, a: dict) -> str:
         parts.append(f"time={a['start_min'] // 60:02d}:{a['start_min'] % 60:02d}")
     if a.get("appointment_id"):
         parts.append(f"appointment_id={a['appointment_id']}")
+    if a.get("late"):
+        parts.append("late=yes")
     return " ".join(parts)
 
 
@@ -209,6 +243,11 @@ def format_lookup_reply(items: list[dict], window_days: int) -> str:
            "To reschedule: keep the same clinician unless they ask for someone else or anyone; call check_availability_v2 "
            "with that clinician_name, location and visit_type, then reschedule_appointment_v2 with the tebra_appointment_id. "
            "To cancel: cancel_appointment_v2 with the tebra_appointment_id.")
+    if any(a.get("late") for a in items):
+        how += (" Visits marked LATE start within 12 hours: don't call check_availability_v2, reschedule_appointment_v2 "
+                "or cancel_appointment_v2 for them; give the late-change message and offer to keep it or the front desk. "
+                "If they asked to move or cancel it, the end-of-call summary must start \"LATE CHANGE: wants to "
+                "move/cancel <day time>\", even if they keep it or other visits changed.")
     return head + how + " [ids (do not read aloud): " + " | ".join(_lookup_ids(i, a) for i, a in enumerate(items, 1)) + "]"
 
 
@@ -273,6 +312,12 @@ async def inbound_lookup_appointments_v2(request: Request):
             t24 = a.get("appointment_time_24hr") or ""
             start_min = parts[1] if parts else (int(t24[:2]) * 60 + int(t24[3:5]) if len(t24) >= 5 and t24[2] == ":" else None)
             pid = (det or {}).get("provider_id") or (sb or {}).get("tebra_provider_id")
+            start_utc = (det or {}).get("start_utc")
+            if not start_utc and start_min is not None:    # no details: Tebra list date + time (clinic time)
+                try:
+                    start_utc = la_to_utc(str(a.get("appointment_date")), start_min // 60, start_min % 60)
+                except (TypeError, ValueError):
+                    start_utc = None
             items.append({
                 "tebra_appointment_id": tid,
                 "appointment_id": (sb or {}).get("id"),
@@ -283,8 +328,10 @@ async def inbound_lookup_appointments_v2(request: Request):
                 "clinician": _who(ref, pid, sb),
                 "clinic": _where(ref, (det or {}).get("location_id"), (sb or {}).get("location") or a.get("service_location_name")),
                 "visit_type": _visit_type_from(sb, (det or {}).get("duration"), None),
+                "late": is_late_change(start_utc, _now_utc()),
             })
-        logger.info("[%s] v2/lookup appts=%s ids=%s", rid, len(items), [i["tebra_appointment_id"] for i in items])
+        logger.info("[%s] v2/lookup appts=%s ids=%s late=%s", rid, len(items), [i["tebra_appointment_id"] for i in items],
+                    [i["tebra_appointment_id"] for i in items if i["late"]])
         if selected and not items:
             return build_vapi_response(tool_call_id, "That tebra_appointment_id isn't one of this caller's upcoming appointments. Call again without selected_tebra_appointment_id.")
         return build_vapi_response(tool_call_id, format_lookup_reply(items, TEBRA_INBOUND_APPOINTMENTS_WINDOW_DAYS))
@@ -450,6 +497,9 @@ async def reschedule_appointment_v2(request: Request):
                 if (prev["date"], prev["start_min"]) == (date_s, start_min) and (not arg_pid or arg_pid == prev["pid"]):
                     return build_vapi_response(tool_call_id, _rescheduled_msg(prev, idempotent=True))
                 return build_vapi_response(tool_call_id, _already_moved_msg(prev))
+            if is_late_change(old_start, _now_utc()):
+                logger.info("[%s] v2/reschedule LATE CHANGE blocked old=%s start=%s", rid, old_tid, old_start.isoformat())
+                return build_vapi_response(tool_call_id, late_change_reply("move", _when_of(old_parts), old_tid))
             det = await svc.appointment_details(old_tid, old_parts[0] if old_parts else None, rid)
             old_pid = (det or {}).get("provider_id") or (sb_old or {}).get("tebra_provider_id")
             old_loc = (det or {}).get("location_id") or got.get("ServiceLocationId")
@@ -649,6 +699,9 @@ async def inbound_cancel_appointment_v2(request: Request):
             if not _is_upcoming(start):
                 logger.info("[%s] v2/inbound-cancel tebra=%s is not upcoming", rid, tid)
                 return build_vapi_response(tool_call_id, "NOT FOUND: that appointment isn't an upcoming one (it has already started or passed), so I can't cancel it. Call inbound_lookup_appointments_v2 and use an upcoming one.")
+            if is_late_change(start, _now_utc()):
+                logger.info("[%s] v2/inbound-cancel LATE CHANGE blocked tebra=%s start=%s", rid, tid, start.isoformat())
+                return build_vapi_response(tool_call_id, late_change_reply("cancel", _when_of(parts), tid))
             try:
                 ref = await svc.load_reference(rid)
             except calendar_store.CalendarStoreError:
@@ -656,7 +709,7 @@ async def inbound_cancel_appointment_v2(request: Request):
             det = await svc.appointment_details(tid, parts[0] if parts else None, rid)
             who = _who(ref, (det or {}).get("provider_id") or (sb or {}).get("tebra_provider_id"), sb)
             where = _where(ref, (det or {}).get("location_id") or got.get("ServiceLocationId"), (sb or {}).get("location"))
-            when = f"{spoken_day(parts[0])} at {format_12hr(parts[1] // 60, parts[1] % 60)}" if parts else "upcoming"
+            when = _when_of(parts)
 
             confirm_key = ("cancel", tid)
             if not _take_confirm(confirm_key, _is_true(args.get("confirmed"))):
