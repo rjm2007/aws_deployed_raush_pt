@@ -13,7 +13,8 @@ TMP_NAME="pg-restore-test"
 
 dump="${1:-}"
 if [[ -z "$dump" ]]; then
-  dump=$(find "$BACKUP_ROOT/hourly" "$BACKUP_ROOT/daily" -name '*.dump' -type f -printf '%T@ %p\n' 2>/dev/null \
+  # `|| true`: find exits 1 when daily/ does not exist yet (set -o pipefail would stop the script).
+  dump=$( { find "$BACKUP_ROOT/hourly" "$BACKUP_ROOT/daily" -name '*.dump' -type f -printf '%T@ %p\n' 2>/dev/null || true; } \
          | sort -n | tail -1 | cut -d' ' -f2-)
 fi
 [[ -n "$dump" && -f "$dump" ]] || { echo "no dump found" >&2; exit 1; }
