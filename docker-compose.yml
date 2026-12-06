@@ -1,57 +1,172 @@
+# Rausch PT backend stack on one t3.small (2 GB RAM + 2 GB swap, see ops/server/setup_swap.sh).
+#
+# Memory budget (mem_limit = hard cap per container; see ops/CUTOVER.md "Memory budget"):
+#   postgres 512m | api 384m | dashboard 256m | scheduler-tebra-sync 224m | scheduler-leads 160m
+#   scheduler-leads-sms 128m | scheduler-reminders 128m (profile, normally off) | caddy 96m
+# postgres + api also get a negative oom_score_adj so the kernel kills a scheduler first.
+#
+# DB_BACKEND (in .env): rest = Supabase (rollback path), pg = the postgres service below.
+# postgres always runs; with DB_BACKEND=rest the app simply ignores it.
+#
+# Not started by a plain `docker compose up -d`:
+#   scheduler-reminders  -> profile "reminders" (intentionally off; ask before enabling)
+#   dashboard            -> profile "dashboard" (start: docker compose --profile dashboard up -d dashboard)
+# The dashboard is built on this server from the frontend repo (public), cloned next to this one:
+#   git clone https://github.com/rjm2007/Rausch_Form.git ~/rausch_form
+#   update: cd ~/rausch_form && git pull && cd ~/project && docker compose --profile dashboard up -d --build dashboard
+
+# Container stdout logs are capped (bug 6): 10 MB x 3 files per service.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+# Shared settings for the python image (api + schedulers).
+x-app: &app
+  build: .
+  restart: unless-stopped
+  logging: *default-logging
+  env_file: .env
+  volumes:
+    - ./logs:/code/logs
+  depends_on:
+    postgres:
+      condition: service_healthy
+
 services:
-  api:
-    build: .
-    container_name: api
+  postgres:
+    image: postgres:17-alpine
+    container_name: postgres
     restart: unless-stopped
-    env_file: .env
+    logging: *default-logging
+    # NO ports: only reachable on the compose network (api, schedulers, dashboard).
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-rausch}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      TZ: UTC
+      PGTZ: UTC
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=512MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - max_connections=40
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - timezone=UTC
+      - -c
+      - log_timezone=UTC
+      - -c
+      - log_min_duration_statement=1000
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    shm_size: 128m
+    mem_limit: 512m
+    oom_score_adj: -800
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d \"$${POSTGRES_DB}\" -h 127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  api:
+    <<: *app
+    container_name: api
+    environment:
+      LOG_FILE: tebra_debug.log   # app/ logger file for this process (one writer per file)
+      DB_POOL_MAX: "5"
     expose:
       - "8000"
-    volumes:
-      - ./logs:/code/logs
+    mem_limit: 384m
+    oom_score_adj: -500
 
   scheduler-leads:
-    build: .
+    <<: *app
     container_name: scheduler-leads
-    restart: unless-stopped
-    env_file: .env
+    environment:
+      LOG_FILE: app_scheduler_leads.log   # app/ logger file for this process (one writer per file)
+      DB_POOL_MAX: "2"
     command: ["python", "scheduler_leads.py"]
-    volumes:
-      - ./logs:/code/logs
+    mem_limit: 160m
 
+  # Sends reminder SMS. Intentionally OFF (see CLAUDE.md). Start only when asked:
+  #   docker compose --profile reminders up -d scheduler-reminders
   scheduler-reminders:
-    build: .
+    <<: *app
     container_name: scheduler-reminders
-    restart: unless-stopped
-    env_file: .env
+    profiles: ["reminders"]
+    environment:
+      LOG_FILE: app_scheduler_reminders.log   # app/ logger file for this process (one writer per file)
+      DB_POOL_MAX: "2"
     command: ["python", "scheduler_reminders.py"]
-    volumes:
-      - ./logs:/code/logs
+    mem_limit: 128m
 
-  # Copies the Tebra calendar into Supabase (tebra_appointments) for multi-provider availability.
+  # Copies the Tebra calendar into the DB (tebra_appointments) for multi-provider availability.
   scheduler-tebra-sync:
-    build: .
+    <<: *app
     container_name: scheduler-tebra-sync
-    restart: unless-stopped
-    env_file: .env
+    environment:
+      LOG_FILE: app_scheduler_tebra_sync.log   # app/ logger file for this process (one writer per file)
+      DB_POOL_MAX: "2"
     command: ["python", "scheduler_tebra_sync.py"]
-    volumes:
-      - ./logs:/code/logs
+    mem_limit: 224m
 
   # Optional (client testing): sends intro SMS to new leads.
   # Enable by running: docker compose up -d scheduler-leads-sms
   scheduler-leads-sms:
-    build: .
+    <<: *app
     container_name: scheduler-leads-sms
-    restart: unless-stopped
-    env_file: .env
+    environment:
+      LOG_FILE: app_scheduler_leads_sms.log   # app/ logger file for this process (one writer per file)
+      DB_POOL_MAX: "2"
     command: ["python", "scheduler_leads_sms.py"]
-    volumes:
-      - ./logs:/code/logs
+    mem_limit: 128m
+
+  # CRM dashboard + lead form (Next.js standalone, frontend repo rjm2007/Rausch_Form).
+  # Built here from ~/rausch_form (DASHBOARD_SRC overrides the path).
+  # Only the two variables it needs are passed (not the whole backend .env).
+  dashboard:
+    build: ${DASHBOARD_SRC:-../rausch_form}
+    image: rausch-dashboard:latest
+    container_name: dashboard
+    # Profile: a plain `up -d` never touches it, so a missing image can't block the backend.
+    # Start/update: docker compose --profile dashboard up -d dashboard
+    profiles: ["dashboard"]
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      NEXT_TELEMETRY_DISABLED: "1"
+      DATABASE_URL: ${DASHBOARD_DATABASE_URL:-${DATABASE_URL:-}}
+      AUTH_SECRET: ${AUTH_SECRET:-}
+      TZ: UTC
+    expose:
+      - "3000"
+    mem_limit: 256m
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   caddy:
     image: caddy:2-alpine
     container_name: caddy
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "80:80"
       - "443:443"
@@ -60,9 +175,13 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile
       - caddy_data:/data
       - caddy_config:/config
+    mem_limit: 96m
+    # Only api: caddy (and backend.aibolt.ai) must come up even if the dashboard image is missing.
     depends_on:
       - api
 
 volumes:
   caddy_data:
   caddy_config:
+  # Postgres data. NEVER `docker compose down -v` / `docker volume prune` (deletes the database).
+  pgdata:

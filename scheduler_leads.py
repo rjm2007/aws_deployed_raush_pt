@@ -4,8 +4,11 @@
 # Runs forever as its own container.
 # - Pulls leads from Supabase queues
 # - Only places calls during clinic office hours in America/Los_Angeles (configurable)
-# - Claims (marks in_progress) before calling to avoid double-calls
-# - Triggers Vapi outbound calls
+# - Claims (marks in_progress) before calling to avoid double-calls — the claim is conditional on the
+#   queue_status we read, so two runs can never both call the same lead
+# - Triggers Vapi outbound calls; a call that fails to START goes to manual_follow_up
+#   (note "[call_start_failed] <reason>") and is never re-queued
+# - The 4 candidate-group queries run in parallel (app/db/leads.fetch_call_candidates), same filters as before
 # - Writes logs to /code/logs/scheduler_leads.log
 #
 # TEMP client / demo — near-instant outbound after a lead is inserted:
@@ -14,19 +17,21 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
-import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
 from zoneinfo import ZoneInfo
 
-from app.utils.names import clean_person_name
-
 load_dotenv()
+
+from app.core.http import get_client  # noqa: E402
+from app.core.logger import mask_phone, scrub, setup_file_logger  # noqa: E402
+from app.db import backend_name, check_server_key  # noqa: E402
+from app.db import leads as db_leads  # noqa: E402
+from app.utils.names import clean_person_name  # noqa: E402
 
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -70,32 +75,14 @@ SMS_TO_CALL_DELAY_MINUTES = int(os.getenv("LEADS_SMS_TO_CALL_DELAY_MINUTES", "10
 NEW_LEAD_SMS_GRACE_SECONDS = int(os.getenv("LEADS_NEW_LEAD_SMS_GRACE_SECONDS", "60"))
 
 
-def _setup_logger() -> logging.Logger:
-    os.makedirs("logs", exist_ok=True)
-    logger = logging.getLogger("scheduler_leads")
-    logger.setLevel(logging.INFO)
-    if logger.handlers:
-        return logger
-
-    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
-    fh = logging.FileHandler("logs/scheduler_leads.log", encoding="utf-8")
-    fh.setFormatter(fmt)
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    logger.addHandler(fh)
-    logger.addHandler(sh)
-    return logger
+logger = setup_file_logger("scheduler_leads", "scheduler_leads.log", stream=True)
 
 
-logger = _setup_logger()
+def db_env_ok() -> bool:
+    if backend_name() == "pg":
+        return bool(os.getenv("DATABASE_URL"))
+    return bool(SUPABASE_URL and (SUPABASE_API_KEY or os.getenv("SUPABASE_SERVICE_ROLE_KEY")))
 
-
-SUPABASE_HEADERS = {
-    "apikey": SUPABASE_API_KEY,
-    "Authorization": f"Bearer {SUPABASE_API_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation",
-}
 
 VAPI_HEADERS = {"Authorization": f"Bearer {VAPI_API_KEY}", "Content-Type": "application/json"}
 
@@ -138,40 +125,12 @@ def format_phone(phone: str) -> str | None:
     return "+" + digits_only
 
 
-async def supabase_get(path: str) -> list:
-    url = f"{SUPABASE_URL}{path}"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(url, headers=SUPABASE_HEADERS)
-            if r.status_code == 200:
-                data = r.json()
-                return data if isinstance(data, list) else []
-            logger.warning("supabase_get status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return []
-    except Exception as e:
-        logger.exception("supabase_get exception: %s", e)
-        return []
-
-
-async def supabase_patch(path: str, data: dict) -> bool:
-    url = f"{SUPABASE_URL}{path}"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.patch(url, headers=SUPABASE_HEADERS, json=data)
-            if r.status_code in (200, 204):
-                return True
-            logger.warning("supabase_patch status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return False
-    except Exception as e:
-        logger.exception("supabase_patch exception: %s", e)
-        return False
-
-
-async def trigger_vapi_call(assistant_id: str, phone: str, variable_values: dict) -> dict | None:
+async def trigger_vapi_call(assistant_id: str, phone: str, variable_values: dict) -> tuple[dict | None, str | None]:
+    """Start one Vapi outbound call. Returns (call_obj, None) or (None, short log-safe reason)."""
     e164 = format_phone(phone)
     if not e164:
-        logger.info("trigger_vapi_call SKIP invalid phone=%r", phone)
-        return None
+        logger.info("trigger_vapi_call SKIP invalid phone=%s", mask_phone(phone))
+        return None, "invalid phone"
 
     payload = {
         "assistantId": assistant_id,
@@ -181,21 +140,57 @@ async def trigger_vapi_call(assistant_id: str, phone: str, variable_values: dict
     }
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            r = await client.post("https://api.vapi.ai/call/phone", headers=VAPI_HEADERS, json=payload)
-            if r.status_code == 201:
-                call_obj = r.json()
-                logger.info("trigger_vapi_call SUCCESS vapi_call_id=%s phone=%s", call_obj.get("id"), e164)
-                return call_obj
-            logger.warning("trigger_vapi_call FAILED status=%s phone=%s body=%s", r.status_code, e164, (r.text or "")[:400])
-            return None
+        r = await get_client("vapi").post("https://api.vapi.ai/call/phone", headers=VAPI_HEADERS, json=payload,
+                                          timeout=15.0)
+        if r.status_code == 201:
+            call_obj = r.json()
+            logger.info("trigger_vapi_call SUCCESS vapi_call_id=%s phone=%s", call_obj.get("id"), mask_phone(e164))
+            return call_obj, None
+        reason = f"vapi status={r.status_code} {scrub((r.text or '')[:200])}"
+        logger.warning("trigger_vapi_call FAILED status=%s phone=%s len=%s", r.status_code, mask_phone(e164),
+                       len(r.text or ""))
+        return None, reason
     except Exception as e:
-        logger.exception("trigger_vapi_call exception phone=%s: %s", e164, e)
+        logger.warning("trigger_vapi_call exception phone=%s: %s", mask_phone(e164), type(e).__name__)
+        return None, f"exception {type(e).__name__}"
+
+
+def _ts(raw) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(raw).replace("Z", "+00:00")) if raw else None
+    except Exception:
         return None
 
 
+def pick_leads(groups: dict[str, list[dict]], now: datetime) -> list[dict]:
+    """Same eligibility + order as before: new (after SMS grace), stale in_progress, due follow_up,
+    message_sent after the SMS-to-call delay."""
+    leads: list[dict] = []
+    new_cutoff = now - timedelta(seconds=NEW_LEAD_SMS_GRACE_SECONDS)
+    for l in groups.get("new") or []:
+        created = _ts(l.get("created_at"))
+        if created is None or created <= new_cutoff:
+            leads.append(l)
+    cutoff = now - timedelta(minutes=MIN_RETRY_AGE_MINUTES)
+    for l in groups.get("in_progress") or []:
+        updated = _ts(l.get("updated_at"))
+        if updated is None or updated <= cutoff:
+            leads.append(l)
+    leads.extend(groups.get("follow_up") or [])
+    sms_cutoff = now - timedelta(minutes=SMS_TO_CALL_DELAY_MINUTES)
+    for l in groups.get("message_sent") or []:
+        sms_ts = _ts(l.get("sms_sent_at") or l.get("updated_at"))
+        if sms_ts is None or sms_ts <= sms_cutoff:
+            leads.append(l)
+    return leads
+
+
+def _append_note(existing: str | None, note: str) -> str:
+    return f"{existing}\n{note}" if (existing or "").strip() else note
+
+
 async def job_call_new_leads():
-    if not (SUPABASE_URL and SUPABASE_API_KEY and VAPI_API_KEY and VAPI_OUTBOUND_LEAD_ASSISTANT_ID and VAPI_PHONE_NUMBER_ID):
+    if not (db_env_ok() and VAPI_API_KEY and VAPI_OUTBOUND_LEAD_ASSISTANT_ID and VAPI_PHONE_NUMBER_ID):
         logger.error("Missing required env vars for scheduler_leads; skipping run.")
         return
 
@@ -217,81 +212,8 @@ async def job_call_new_leads():
 
     logger.info("── job_call_new_leads START ──")
 
-    # New leads
-    new_leads = await supabase_get(
-        "/rest/v1/leads"
-        "?queue_status=eq.new"
-        "&call_attempts=lt.3"
-        "&select=id,full_name,phone,service_of_interest,preferred_location,call_attempts,created_at,updated_at,sms_sent_at"
-        "&order=created_at.asc"
-        f"&limit={BATCH_SIZE}"
-    )
-
-    # Retry leads: only if stale enough
-    retry_candidates = await supabase_get(
-        "/rest/v1/leads"
-        "?queue_status=eq.in_progress"
-        "&call_attempts=lt.3"
-        "&select=id,full_name,phone,service_of_interest,preferred_location,call_attempts,created_at,updated_at,sms_sent_at"
-        "&order=updated_at.asc"
-        f"&limit={BATCH_SIZE}"
-    )
-
-    now_z = now_utc().strftime("%Y-%m-%dT%H:%M:%S.%f") + "Z"
-    callback_leads = await supabase_get(
-        "/rest/v1/leads"
-        "?queue_status=eq.follow_up"
-        f"&callback_requested_at=lte.{now_z}"
-        "&select=id,full_name,phone,service_of_interest,preferred_location,call_attempts,created_at,updated_at,sms_sent_at"
-        "&order=callback_requested_at.asc"
-        f"&limit={BATCH_SIZE}"
-    )
-
-    # message_sent leads: SMS was sent, now wait LEADS_SMS_TO_CALL_DELAY_MINUTES before calling
-    sms_sent_candidates = await supabase_get(
-        "/rest/v1/leads"
-        "?queue_status=eq.message_sent"
-        "&select=id,full_name,phone,service_of_interest,preferred_location,call_attempts,created_at,updated_at,sms_sent_at"
-        "&order=sms_sent_at.asc"
-        f"&limit={BATCH_SIZE}"
-    )
-
-    leads: list[dict] = []
-
-    # new leads: skip ones younger than the grace window so the intro SMS goes out before the call
-    new_cutoff = now_utc() - timedelta(seconds=NEW_LEAD_SMS_GRACE_SECONDS)
-    for l in (new_leads or []):
-        ts = l.get("created_at") or ""
-        try:
-            created = datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
-        except Exception:
-            created = None
-        if created is None or created <= new_cutoff:
-            leads.append(l)
-
-    # stale retry filter
-    cutoff = now_utc() - timedelta(minutes=MIN_RETRY_AGE_MINUTES)
-    for l in (retry_candidates or []):
-        ts = l.get("updated_at") or ""
-        try:
-            updated = datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
-        except Exception:
-            updated = None
-        if updated is None or updated <= cutoff:
-            leads.append(l)
-
-    leads.extend(callback_leads or [])
-
-    # message_sent → only call if the SMS was sent at least SMS_TO_CALL_DELAY_MINUTES ago
-    sms_cutoff = now_utc() - timedelta(minutes=SMS_TO_CALL_DELAY_MINUTES)
-    for l in (sms_sent_candidates or []):
-        ts = l.get("sms_sent_at") or l.get("updated_at") or ""
-        try:
-            sms_ts = datetime.fromisoformat(ts.replace("Z", "+00:00")) if ts else None
-        except Exception:
-            sms_ts = None
-        if sms_ts is None or sms_ts <= sms_cutoff:
-            leads.append(l)
+    groups = await db_leads.fetch_call_candidates(BATCH_SIZE, now_utc())
+    leads = pick_leads(groups, now_utc())
 
     if not leads:
         logger.info("No leads to call; done.")
@@ -312,26 +234,25 @@ async def job_call_new_leads():
             continue
 
         e164 = format_phone(phone)
+        prev_status = lead.get("queue_status")
         if not e164:
-            logger.info("Invalid phone for lead_id=%s phone=%r -> manual_follow_up", lead_id, phone)
-            await supabase_patch(
-                f"/rest/v1/leads?id=eq.{lead_id}",
+            logger.info("Invalid phone for lead_id=%s phone=%s -> manual_follow_up", lead_id, mask_phone(phone))
+            await db_leads.claim_lead(
+                lead_id, prev_status,
                 {"queue_status": "manual_follow_up", "notes": f"Invalid phone number: {phone}", "updated_at": now_iso()},
             )
             continue
 
-        # Claim lead
-        marked = await supabase_patch(
-            f"/rest/v1/leads?id=eq.{lead_id}",
-            {"queue_status": "in_progress", "updated_at": now_iso()},
-        )
+        # Claim lead — only if nobody changed queue_status since we read it (0 rows -> skip this round)
+        marked = await db_leads.claim_lead(lead_id, prev_status, {"queue_status": "in_progress", "updated_at": now_iso()})
         if not marked:
+            logger.info("lead_id=%s claim skipped (queue_status changed from %s)", lead_id, prev_status)
             continue
 
-        logger.info("Calling lead_id=%s name=%r phone=%s", lead_id, full_name, e164)
+        logger.info("Calling lead_id=%s from=%s phone=%s", lead_id, prev_status, mask_phone(e164))
         # Spoken names drop test labels ("Kris Jorge Test 4" -> "Kris"); booking keeps the raw name.
         spoken_full, spoken_first = clean_person_name(full_name)
-        call_obj = await trigger_vapi_call(
+        call_obj, reason = await trigger_vapi_call(
             assistant_id=VAPI_OUTBOUND_LEAD_ASSISTANT_ID,
             phone=phone,
             variable_values={
@@ -346,11 +267,14 @@ async def job_call_new_leads():
             },
         )
         if call_obj is None:
-            # revert claim so it can be retried later
-            # message_sent leads revert to message_sent (SMS already done); others revert to new
-            prev_status = lead.get("queue_status", "new")
-            revert_to = "message_sent" if prev_status == "message_sent" else "new"
-            await supabase_patch(f"/rest/v1/leads?id=eq.{lead_id}", {"queue_status": revert_to, "updated_at": now_iso()})
+            # Bug 2: a call that failed to START is never re-queued (user rule) — staff follow up.
+            note = f"[call_start_failed] {reason or 'unknown'}"
+            await db_leads.update_lead(lead_id, {
+                "queue_status": "manual_follow_up",
+                "notes": _append_note(lead.get("notes"), note),
+                "updated_at": now_iso(),
+            }, rid="leads")
+            logger.warning("lead_id=%s call start failed -> manual_follow_up (%s)", lead_id, reason)
         else:
             calls_started += 1
 
@@ -372,7 +296,10 @@ async def job_flush_pending_appointment_sms():
 
 
 async def main():
-    missing = [k for k in ("SUPABASE_URL", "SUPABASE_API_KEY", "VAPI_API_KEY", "VAPI_PHONE_NUMBER_ID") if not os.getenv(k)]
+    check_server_key(logger)   # ERROR log if SUPABASE_SERVICE_ROLE_KEY is unset (bug 1)
+    missing = [k for k in ("VAPI_API_KEY", "VAPI_PHONE_NUMBER_ID") if not os.getenv(k)]
+    if not db_env_ok():
+        missing.append("DATABASE_URL" if backend_name() == "pg" else "SUPABASE_URL/SUPABASE key")
     if missing:
         logger.error("STARTUP ERROR missing env vars: %s", missing)
         return

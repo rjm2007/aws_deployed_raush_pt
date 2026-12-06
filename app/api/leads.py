@@ -1,5 +1,6 @@
-import httpx
-from datetime import datetime, timedelta
+import asyncio
+import json
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -7,13 +8,13 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from app.core.config import (
-    SUPABASE_URL,
-    SUPABASE_HEADERS,
-    SUPABASE_PRACTICE_ID,
     VAPI_REMINDER_ASSISTANT_ID,
     VAPI_INBOUND_ASSISTANT_ID,
 )
 from app.core.logger import logger
+from app.db import appointments as db_appointments
+from app.db import leads as db_leads
+from app.db import notifications as db_notifications
 from app.models.requests import (
     InboundCallerLookupRequest,
     UpdateInboundStatusRequest,
@@ -36,7 +37,9 @@ from app.utils.parser import (
 )
 from app.services.twilio_service import twilio_send_sms
 from app.services.appointment_sms_service import build_appointment_sms, flush_pending_for_call
+from app.utils.log_safe import body_shape, mask_phone, safe_args
 from app.utils.names import clean_person_name
+from app.utils.timing import StepTimer
 from app.utils.time_utils import callback_time_to_utc_iso, la_to_utc
 from app.utils.call_outcome import decide_lead_update, extract_call_outcome
 from app.services import booking_v2_service
@@ -135,6 +138,11 @@ def _extract_inbound_call_id_from_vapi(body: dict, request: Request | None = Non
     return None
 
 
+def _utc_now_iso() -> str:
+    """Timezone-aware UTC timestamp for DB columns (bug 11: no naive utcnow())."""
+    return datetime.now(timezone.utc).isoformat()
+
+
 def _preview_text(s: str | None, max_len: int = 240) -> str | None:
     if s is None:
         return None
@@ -146,7 +154,7 @@ def _preview_text(s: str | None, max_len: int = 240) -> str | None:
 
 def _log_inbound_status_return(rid: str, tool_call_id: str | None, message: str) -> JSONResponse:
     content = vapi_response_content(tool_call_id, message)
-    logger.info("[%s] update-inbound-status RESPONSE_JSON=%s", rid, content)
+    logger.info("[%s] update-inbound-status RESPONSE tool_call_id=%s chars=%s", rid, tool_call_id, len(message or ""))
     return JSONResponse(content=content)
 
 
@@ -184,7 +192,7 @@ async def update_inbound_status(request: Request):
         rid = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== update-inbound-status START ========", rid)
-        logger.info("[%s] update-inbound-status body=%s", rid, body)
+        logger.info("[%s] update-inbound-status body=%s", rid, body_shape(body))
 
         tool_call_id, args = _extract_tool_args(body)
         logger.info(
@@ -221,18 +229,18 @@ async def update_inbound_status(request: Request):
 
         logger.info(
             "[%s] update-inbound-status request_summary call_id=%s crm_status=%s route=%r appointment_id=%r "
-            "caller_number_tail=%s caller_name=%r notes_preview=%r",
+            "caller=%s caller_name_len=%s notes_len=%s",
             rid,
             call_id,
             crm_status,
             route,
             appointment_id,
-            (caller_number[-4:] if caller_number and len(caller_number) >= 4 else caller_number),
-            caller_name,
-            _preview_text(notes),
+            mask_phone(caller_number),
+            len(str(caller_name or "")),
+            len(str(notes or "")),
         )
 
-        now_iso = datetime.utcnow().isoformat()
+        now_iso = _utc_now_iso()
         payload = {
             "call_id": call_id,
             "crm_status": crm_status,
@@ -246,12 +254,11 @@ async def update_inbound_status(request: Request):
         }
         payload = {k: v for k, v in payload.items() if v is not None and v != ""}
 
-        logger.info("[%s] update-inbound-status supabase_payload=%s", rid, payload)
+        logger.info("[%s] update-inbound-status supabase_payload keys=%s", rid, sorted(payload))
         row, upsert_err = await _upsert_inbound_calls_row(rid, payload)
         logger.info("[%s] update-inbound-status upsert result row=%s err=%s", rid, row is not None, upsert_err)
 
         ok_msg = f"Inbound call {call_id} saved with crm_status={crm_status}."
-        logger.info("[%s] update-inbound-status RESPONSE tool_call_id=%s message=%r", rid, tool_call_id, ok_msg)
         if not tool_call_id:
             logger.warning("[%s] update-inbound-status no tool_call_id — Vapi may report 'No result returned'.", rid)
         return _log_inbound_status_return(rid, tool_call_id, ok_msg)
@@ -293,25 +300,7 @@ def _phone_digits_variants(phone: str) -> list[str]:
 
 async def _fetch_leads_by_phone(phone_variants: list[str]) -> list[dict]:
     """Return ALL leads sharing this phone (multiple family members / typos share numbers)."""
-    if not phone_variants:
-        return []
-    in_list = ",".join(f'"{v}"' for v in phone_variants)
-    params = [
-        ("select", "id,full_name,phone,service_of_interest,preferred_location,queue_status,tebra_patient_id,created_at,updated_at"),
-        ("phone", f"in.({in_list})"),
-        ("order", "updated_at.desc"),
-        ("limit", "10"),
-    ]
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(f"{SUPABASE_URL}/rest/v1/leads", headers=SUPABASE_HEADERS, params=params)
-            if r.status_code == 200:
-                rows = r.json() or []
-                return rows if isinstance(rows, list) else []
-            logger.warning("caller_lookup leads status=%s body=%s", r.status_code, (r.text or "")[:200])
-    except Exception as e:
-        logger.warning("caller_lookup leads exception: %s", e)
-    return []
+    return await db_leads.find_leads_by_phones(phone_variants, limit=10)
 
 
 async def _fetch_upcoming_appointments_by_phone(phone_variants: list[str]) -> list[dict]:
@@ -319,26 +308,7 @@ async def _fetch_upcoming_appointments_by_phone(phone_variants: list[str]) -> li
         return []
     la = ZoneInfo("America/Los_Angeles")
     today = datetime.now(la).date().isoformat()
-    in_list = ",".join(f'"{v}"' for v in phone_variants)
-    params = [
-        ("select", "id,tebra_appointment_id,patient_name,patient_phone,appointment_date,appointment_time,location,service,status,lead_id"),
-        ("patient_phone", f"in.({in_list})"),
-        ("appointment_date", f"gte.{today}"),
-        ("status", "in.(scheduled,confirmed)"),
-        ("or", f"(practice_id.eq.{SUPABASE_PRACTICE_ID},practice_id.is.null)"),
-        ("order", "appointment_date.asc,appointment_time.asc"),
-        ("limit", "10"),
-    ]
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(f"{SUPABASE_URL}/rest/v1/appointments", headers=SUPABASE_HEADERS, params=params)
-            if r.status_code == 200:
-                rows = r.json() or []
-                return rows if isinstance(rows, list) else []
-            logger.warning("caller_lookup appts status=%s body=%s", r.status_code, (r.text or "")[:200])
-    except Exception as e:
-        logger.warning("caller_lookup appts exception: %s", e)
-    return []
+    return await db_appointments.fetch_upcoming_by_phones(phone_variants, today, limit=10)
 
 
 def _late_mark(appt: dict) -> str:
@@ -400,15 +370,16 @@ async def inbound_caller_lookup(request: Request):
     vapi_phone = extract_vapi_caller_number_from_body(body if isinstance(body, dict) else None)
     phone_raw = (arg_phone or vapi_phone or "").strip()
 
-    logger.info("[%s] inbound-caller-lookup phone_arg=%r vapi_phone=%r", rid, arg_phone, vapi_phone)
+    logger.info("[%s] inbound-caller-lookup phone_arg=%s vapi_phone=%s", rid, mask_phone(arg_phone), mask_phone(vapi_phone))
 
     if not phone_raw:
         msg = "No caller phone available. Please ask the caller for their name and continue normally."
         return build_vapi_response(tool_call_id, msg)
 
+    timer = StepTimer(rid, "inbound-caller-lookup")
     variants = _phone_digits_variants(phone_raw)
-    leads = await _fetch_leads_by_phone(variants)
-    appts = await _fetch_upcoming_appointments_by_phone(variants)
+    leads, appts = await asyncio.gather(_fetch_leads_by_phone(variants), _fetch_upcoming_appointments_by_phone(variants))
+    timer.mark("leads+appts")
 
     upcoming = []
     for a in appts:
@@ -537,13 +508,13 @@ async def inbound_caller_lookup(request: Request):
     }
 
     logger.info(
-        "[%s] inbound-caller-lookup found=%s leads=%d upcoming=%d candidates=%r",
-        rid, found, len(leads), len(upcoming), candidate_names,
+        "[%s] inbound-caller-lookup found=%s leads=%d upcoming=%d candidates=%d",
+        rid, found, len(leads), len(upcoming), len(candidate_names),
     )
+    timer.done()
 
     # Vapi tool returns must be a string; serialize JSON so the assistant can parse it.
-    import json as _json
-    return build_vapi_response(tool_call_id, _json.dumps(result, separators=(",", ":")))
+    return build_vapi_response(tool_call_id, json.dumps(result, separators=(",", ":")))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -569,7 +540,7 @@ async def update_lead_status(request: Request):
         rid  = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== update-lead-status START ========", rid)
-        logger.info("[%s] update-lead-status body=%s", rid, body)
+        logger.info("[%s] update-lead-status body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:
@@ -594,22 +565,16 @@ async def update_lead_status(request: Request):
 
         if not lead_id:
             msg = "Missing lead_id. Cannot update lead."
-            logger.warning("[%s] update-lead-status — no lead_id in args: %s", rid, args)
+            logger.warning("[%s] update-lead-status — no lead_id in args: %s", rid, safe_args(args))
             return build_vapi_response(tool_call_id, msg)
 
         # ── Verify lead exists and check current state for idempotency ──
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/leads?id=eq.{lead_id}"
-                f"&select=id,queue_status,lead_outcome,call_attempts,last_called_at",
-                headers=SUPABASE_HEADERS,
+        current_lead = await db_leads.fetch_lead(lead_id, columns=db_leads.COLS_STATUS, rid=rid)
+        if not current_lead:
+            return build_vapi_response(
+                tool_call_id,
+                f"Lead with id {lead_id} not found. Cannot update."
             )
-            if r.status_code != 200 or not r.json():
-                return build_vapi_response(
-                    tool_call_id,
-                    f"Lead with id {lead_id} not found. Cannot update."
-                )
-            current_lead = r.json()[0]
 
         # ── Callback time: a naive value is clinic (LA) wall time, never UTC ──
         if callback_requested_at:
@@ -642,7 +607,7 @@ async def update_lead_status(request: Request):
                     tool_call_id,
                     f"Lead already updated. Status: {current_qs}, Outcome: {current_lead.get('lead_outcome', 'unchanged')}."
                 )
-            detail_data["updated_at"] = datetime.utcnow().isoformat()
+            detail_data["updated_at"] = _utc_now_iso()
             ok = await supabase_update_lead(lead_id, detail_data)
             logger.info("[%s] update-lead-status same status %s — saved details only fields=%s ok=%s",
                         rid, current_qs, sorted(k for k in detail_data if k != "updated_at"), ok)
@@ -654,7 +619,7 @@ async def update_lead_status(request: Request):
             )
 
         # ── Build update payload (only include non-null fields) ──
-        update_data: dict = {"updated_at": datetime.utcnow().isoformat()}
+        update_data: dict = {"updated_at": _utc_now_iso()}
 
         if queue_status:
             update_data["queue_status"]   = queue_status
@@ -684,7 +649,7 @@ async def update_lead_status(request: Request):
         try:
             old_attempts = current_lead.get("call_attempts") or 0
             update_data["call_attempts"]  = old_attempts + 1
-            update_data["last_called_at"] = datetime.utcnow().isoformat()
+            update_data["last_called_at"] = _utc_now_iso()
             logger.info("[%s] update-lead-status call_attempts %s → %s",
                         rid, old_attempts, old_attempts + 1)
         except Exception as e:
@@ -798,7 +763,7 @@ async def vapi_webhook(request: Request):
                     "route": variable_values.get("route") or variable_values.get("intent"),
                     "location": variable_values.get("location"),
                     "notes": (summary or None),
-                    "updated_at": datetime.utcnow().isoformat(),
+                    "updated_at": _utc_now_iso(),
                 }
                 inbound_payload = {k: v for k, v in inbound_payload.items() if v is not None and v != ""}
                 await _upsert_inbound_calls_row(rid, inbound_payload)
@@ -826,97 +791,73 @@ async def vapi_webhook(request: Request):
                     logger.info("[%s] sms notification skipped — reminder call (assistant=%s reminder_type=%s appt_id=%s)",
                                 rid, assistant_id, reminder_type or None, appointment_id)
                 else:
-                    async with httpx.AsyncClient(timeout=10.0) as client:
-                        appt_rows = []
-                        r_appt = await client.get(
-                            f"{SUPABASE_URL}/rest/v1/appointments?id=eq.{appointment_id}"
-                            f"&select=id,patient_name,patient_phone,appointment_date,appointment_time,location,service,status,tebra_appointment_id,provider_name,updated_at",
-                            headers=SUPABASE_HEADERS,
-                        )
-                        if r_appt.status_code == 200:
-                            appt_rows = r_appt.json() or []
+                    appt = await db_appointments.fetch_by_id(appointment_id, db_appointments.COLS_WEBHOOK_SMS)
 
-                        appt = appt_rows[0] if appt_rows else None
+                    # If appointment was rescheduled, find the new appointment row
+                    was_rescheduled = False
+                    if appt and (appt.get("status") == "rescheduled"):
+                        was_rescheduled = True
+                        new_row = await db_appointments.fetch_latest_child(appointment_id, db_appointments.COLS_WEBHOOK_SMS)
+                        if new_row:
+                            appt = new_row
 
-                        # If appointment was rescheduled, find the new appointment row
-                        was_rescheduled = False
-                        if appt and (appt.get("status") == "rescheduled"):
-                            was_rescheduled = True
-                            r_new = await client.get(
-                                f"{SUPABASE_URL}/rest/v1/appointments?rescheduled_from_id=eq.{appointment_id}"
-                                f"&select=id,patient_name,patient_phone,appointment_date,appointment_time,location,service,status,tebra_appointment_id,provider_name,updated_at"
-                                f"&order=updated_at.desc&limit=1",
-                                headers=SUPABASE_HEADERS,
-                            )
-                            if r_new.status_code == 200 and (r_new.json() or []):
-                                appt = (r_new.json() or [None])[0]
+                    if appt:
+                        status = (appt.get("status") or "").lower()
+                        patient_name = appt.get("patient_name") or variable_values.get("patient_name") or ""
+                        patient_phone = appt.get("patient_phone") or variable_values.get("patient_phone")
+                        appt_date = appt.get("appointment_date") or variable_values.get("appointment_date")
+                        appt_time = appt.get("appointment_time") or variable_values.get("appointment_time")
+                        appt_location = appt.get("location") or variable_values.get("location")
+                        appt_service = appt.get("service") or variable_values.get("service")
+                        appt_id_for_log = appt.get("id") or appointment_id
 
-                        if appt:
-                            status = (appt.get("status") or "").lower()
-                            patient_name = appt.get("patient_name") or variable_values.get("patient_name") or ""
-                            patient_phone = appt.get("patient_phone") or variable_values.get("patient_phone")
-                            appt_date = appt.get("appointment_date") or variable_values.get("appointment_date")
-                            appt_time = appt.get("appointment_time") or variable_values.get("appointment_time")
-                            appt_location = appt.get("location") or variable_values.get("location")
-                            appt_service = appt.get("service") or variable_values.get("service")
-                            appt_id_for_log = appt.get("id") or appointment_id
+                        notification_type = None
+                        sms_body = None
 
-                            notification_type = None
-                            sms_body = None
-
-                            if status in ("scheduled", "confirmed"):
-                                if was_rescheduled:
-                                    notification_type = "sms_appointment_rescheduled"
-                                else:
-                                    notification_type = "sms_appointment_confirmed" if status == "confirmed" else "sms_appointment_booked"
-                            elif status == "cancelled":
-                                notification_type = "sms_appointment_cancelled"
+                        if status in ("scheduled", "confirmed"):
+                            if was_rescheduled:
+                                notification_type = "sms_appointment_rescheduled"
                             else:
-                                # rescheduled without a new row found, or unknown: avoid a confusing message
-                                notification_type = None
-                            if notification_type:
-                                sms_body = build_appointment_sms(notification_type, {
-                                    "patient_name": patient_name, "appointment_date": appt_date,
-                                    "appointment_time": appt_time, "location": appt_location,
-                                    "provider_name": appt.get("provider_name"),
+                                notification_type = "sms_appointment_confirmed" if status == "confirmed" else "sms_appointment_booked"
+                        elif status == "cancelled":
+                            notification_type = "sms_appointment_cancelled"
+                        else:
+                            # rescheduled without a new row found, or unknown: avoid a confusing message
+                            notification_type = None
+                        if notification_type:
+                            sms_body = build_appointment_sms(notification_type, {
+                                "patient_name": patient_name, "appointment_date": appt_date,
+                                "appointment_time": appt_time, "location": appt_location,
+                                "provider_name": appt.get("provider_name"),
+                            })
+
+                        if notification_type and sms_body and patient_phone:
+                            # Dedupe: if we already sent this notification for this appointment_id, skip.
+                            already_sent = await db_notifications.sent_exists(appt_id_for_log, notification_type)
+
+                            if not already_sent:
+                                ok, sid, err = await twilio_send_sms(patient_phone, sms_body)
+                                await supabase_insert_notification_log({
+                                    "lead_id": lead_id if (lead_id and not str(lead_id).startswith("{{")) else None,
+                                    "appointment_id": appt_id_for_log,
+                                    "notification_type": notification_type,
+                                    "channel": "sms",
+                                    "status": "sent" if ok else "failed",
+                                    "vapi_call_id": call_id,
+                                    "payload": {
+                                        "to": patient_phone,
+                                        "twilio_sid": sid,
+                                        "error": err,
+                                        "ended_reason": ended_reason,
+                                        "appointment_status": status,
+                                    },
+                                    "sent_at": _utc_now_iso() if ok else None,
                                 })
-
-                            if notification_type and sms_body and patient_phone:
-                                # Dedupe: if we already sent this notification for this appointment_id, skip.
-                                r_existing = await client.get(
-                                    f"{SUPABASE_URL}/rest/v1/notification_log"
-                                    f"?appointment_id=eq.{appt_id_for_log}"
-                                    f"&notification_type=eq.{notification_type}"
-                                    f"&channel=eq.sms"
-                                    f"&status=eq.sent"
-                                    f"&select=id&limit=1",
-                                    headers=SUPABASE_HEADERS,
-                                )
-                                already_sent = (r_existing.status_code == 200 and (r_existing.json() or []))
-
-                                if not already_sent:
-                                    ok, sid, err = await twilio_send_sms(patient_phone, sms_body)
-                                    await supabase_insert_notification_log({
-                                        "lead_id": lead_id if (lead_id and not str(lead_id).startswith("{{")) else None,
-                                        "appointment_id": appt_id_for_log,
-                                        "notification_type": notification_type,
-                                        "channel": "sms",
-                                        "status": "sent" if ok else "failed",
-                                        "vapi_call_id": call_id,
-                                        "payload": {
-                                            "to": patient_phone,
-                                            "twilio_sid": sid,
-                                            "error": err,
-                                            "ended_reason": ended_reason,
-                                            "appointment_status": status,
-                                        },
-                                        "sent_at": datetime.utcnow().isoformat() if ok else None,
-                                    })
-                                    logger.info("[%s] sms notification type=%s appt_id=%s ok=%s err=%s",
-                                                rid, notification_type, appt_id_for_log, ok, err)
-                                else:
-                                    logger.info("[%s] sms notification already sent type=%s appt_id=%s",
-                                                rid, notification_type, appt_id_for_log)
+                                logger.info("[%s] sms notification type=%s appt_id=%s ok=%s err=%s",
+                                            rid, notification_type, appt_id_for_log, ok, err)
+                            else:
+                                logger.info("[%s] sms notification already sent type=%s appt_id=%s",
+                                            rid, notification_type, appt_id_for_log)
         except Exception as _sms_e:
             logger.error("[%s] sms notification error: %s", rid, _sms_e)
 
@@ -925,16 +866,10 @@ async def vapi_webhook(request: Request):
             return JSONResponse(content={"ok": True})
 
         # ── Check if lead was already updated by the tool call ──
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/leads?id=eq.{lead_id}"
-                f"&select=id,queue_status,lead_outcome,call_attempts,notes,metadata",
-                headers=SUPABASE_HEADERS,
-            )
-            if r.status_code != 200 or not r.json():
-                logger.warning("[%s] vapi-webhook — lead %s not found", rid, lead_id)
-                return JSONResponse(content={"ok": True})
-            lead = r.json()[0]
+        lead = await db_leads.fetch_lead(lead_id, columns=db_leads.COLS_WEBHOOK, rid=rid)
+        if not lead:
+            logger.warning("[%s] vapi-webhook — lead %s not found", rid, lead_id)
+            return JSONResponse(content={"ok": True})
 
         current_qs      = lead.get("queue_status")
         current_outcome = lead.get("lead_outcome")
@@ -961,8 +896,8 @@ async def vapi_webhook(request: Request):
             if "voicemail" not in old_notes.lower():
                 ok = await supabase_update_lead(lead_id, {
                     "notes": f"{old_notes} | {vm_note}" if old_notes else vm_note,
-                    "last_called_at": datetime.utcnow().isoformat(),
-                    "updated_at": datetime.utcnow().isoformat(),
+                    "last_called_at": _utc_now_iso(),
+                    "updated_at": _utc_now_iso(),
                 })
                 logger.info("[%s] vapi-webhook voicemail note saved lead_id=%s status=%s ok=%s",
                             rid, lead_id, current_qs, ok)
@@ -1032,8 +967,8 @@ async def vapi_webhook(request: Request):
             "queue_status":   queue_status,
             "lead_outcome":   lead_outcome,
             "call_attempts":  new_attempts,
-            "last_called_at": datetime.utcnow().isoformat(),
-            "updated_at":     datetime.utcnow().isoformat(),
+            "last_called_at": _utc_now_iso(),
+            "updated_at":     _utc_now_iso(),
             "notes": f"{fallback_note}. {summary}" if summary else fallback_note,
         }
 

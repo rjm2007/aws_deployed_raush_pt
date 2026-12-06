@@ -1,11 +1,11 @@
 """
 Data + outside-system work for the v2 (multi-provider) booking endpoints.
 
-- Reference data (clinics, clinicians, services, hours) from calendar_store, cached for 60 s per process.
+- Reference data (clinics, clinicians, services, hours) from calendar_store, cached for 10 min per process.
 - open_slots_for(): loads hours / time off / the Tebra copy and runs the pure availability engine.
 - live_conflicts(): LIVE Tebra GetAppointments right before a booking (the copy can be ~10 min old).
 - resolve_patient(): reuse a Tebra patient only on first + last name AND phone match, else create one.
-- Supabase helpers for leads / appointments used by booking_v2 (REST, anon key, like the rest of the app).
+- Lead / appointment helpers used by booking_v2 — thin wrappers over app/db (no SQL / REST here).
 
 Never imports from app/api.
 """
@@ -14,10 +14,10 @@ import asyncio
 import time
 from datetime import date as date_cls, datetime, timedelta, timezone
 
-import httpx
-
-from app.core.config import SUPABASE_URL, SUPABASE_HEADERS, V2_EARLIEST_BOOKING_DATE
+from app.core.config import V2_EARLIEST_BOOKING_DATE
 from app.core.logger import logger
+from app.db import appointments as db_appointments
+from app.db import leads as db_leads
 from app.services import calendar_store
 from app.services.tebra_service import (
     call_tebra_get_appointment,
@@ -29,7 +29,7 @@ from app.services.tebra_sync import map_row
 from app.utils.availability_engine import NON_BLOCKING_STATUSES, Slot, open_slots
 from app.utils.time_utils import CLINIC_TZ, now_la
 
-_REF_TTL_SECONDS = 60
+_REF_TTL_SECONDS = 600   # clinician / clinic / hours edits show up within 10 min
 _ref_cache: dict = {"at": 0.0, "data": None}
 _ref_lock = asyncio.Lock()
 
@@ -37,7 +37,7 @@ _ref_lock = asyncio.Lock()
 # ─── Reference data ──────────────────────────────────────────────────────────
 
 async def load_reference(rid: str = "?") -> dict:
-    """{"clinics", "clinicians" (all, incl. not bookable), "services", "hours"} — cached 60 s."""
+    """{"clinics", "clinicians" (all, incl. not bookable), "services", "hours"} — cached 10 min."""
     async with _ref_lock:
         if _ref_cache["data"] is not None and time.monotonic() - _ref_cache["at"] < _REF_TTL_SECONDS:
             return _ref_cache["data"]
@@ -54,6 +54,27 @@ async def load_reference(rid: str = "?") -> dict:
 
 def clear_reference_cache() -> None:
     _ref_cache.update(at=0.0, data=None)
+
+
+def clear_caches() -> None:
+    """Every per-process cache of this module (tests)."""
+    clear_reference_cache()
+
+
+async def load_reference_safe(rid: str = "?"):
+    """load_reference() that never raises: returns the data, or the CalendarStoreError it raised.
+    Lets an endpoint start the load early (in parallel) but still answer in its old order."""
+    try:
+        return await load_reference(rid)
+    except calendar_store.CalendarStoreError as e:
+        return e
+
+
+def unwrap(value):
+    """Re-raise an exception kept by load_reference_safe() / gather(return_exceptions=True)."""
+    if isinstance(value, BaseException):
+        raise value
+    return value
 
 
 def providers_for(ref: dict, location_id: int, service_line: str | None) -> set[int]:
@@ -172,12 +193,20 @@ def _digits10(raw: str | None) -> str:
     return digits[-10:] if len(digits) >= 10 else digits
 
 
-async def resolve_patient(first: str, last: str, phone: str, gender: str | None, rid: str = "?") -> dict:
+async def find_patient_matches(first: str, last: str, rid: str = "?") -> dict:
+    """Read-only Tebra patient search (exact first + last name) — can run in parallel with the live check."""
+    return await find_patients_by_name(first, last, rid)
+
+
+async def resolve_patient(first: str, last: str, phone: str, gender: str | None, rid: str = "?",
+                          found: dict | None = None) -> dict:
     """
     Reuse an existing Tebra patient ONLY when first + last name AND phone match; otherwise create one.
+    found: a find_patients_by_name() result already fetched (read-only, e.g. in parallel with the live check).
     Returns {"ok", "patient_id", "created", "error"}.
     """
-    found = await find_patients_by_name(first, last, rid)
+    if found is None:
+        found = await find_patients_by_name(first, last, rid)
     if not found["ok"]:
         return {"ok": False, "patient_id": None, "created": False, "error": found["error"]}
     want = _digits10(phone)
@@ -191,69 +220,25 @@ async def resolve_patient(first: str, last: str, phone: str, gender: str | None,
     return {"ok": True, "patient_id": created["patient_id"], "created": True, "error": None}
 
 
-# ─── Supabase: leads / appointments ──────────────────────────────────────────
-
-async def _sb_get(path: str, params: list[tuple[str, str]], rid: str) -> list[dict] | None:
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(f"{SUPABASE_URL}/rest/v1/{path}", headers=SUPABASE_HEADERS, params=params)
-        if r.status_code == 200:
-            return r.json() or []
-        logger.error("[%s] supabase GET %s status=%s body=%s", rid, path, r.status_code, r.text[:300])
-    except Exception as e:
-        logger.error("[%s] supabase GET %s exception=%s", rid, path, e)
-    return None
-
+# ─── Leads / appointments (app/db) ───────────────────────────────────────────
 
 async def fetch_lead(lead_id: str, rid: str = "?") -> dict | None:
-    rows = await _sb_get("leads", [
-        ("id", f"eq.{lead_id}"),
-        ("select", "id,full_name,phone,service_of_interest,preferred_location,queue_status,lead_outcome,"
-                   "tebra_patient_id,metadata,notes"),
-    ], rid)
-    return rows[0] if rows else None
+    return await db_leads.fetch_lead(lead_id, rid=rid)
 
 
 async def update_lead(lead_id: str, data: dict, metadata_patch: dict | None = None, rid: str = "?") -> bool:
-    """PATCH a lead; metadata_patch is merged into the existing metadata json (read-modify-write)."""
-    body = dict(data)
-    if metadata_patch:
-        lead = await fetch_lead(lead_id, rid) or {}
-        meta = dict(lead.get("metadata") or {})
-        meta.update(metadata_patch)
-        body["metadata"] = meta
-    body.setdefault("updated_at", datetime.now(timezone.utc).isoformat())
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.patch(f"{SUPABASE_URL}/rest/v1/leads?id=eq.{lead_id}",
-                                   headers=SUPABASE_HEADERS, json=body)
-        if r.status_code in (200, 204):
-            logger.info("[%s] lead %s updated keys=%s", rid, lead_id, sorted(body))
-            return True
-        logger.error("[%s] lead update failed status=%s body=%s", rid, r.status_code, r.text[:300])
-    except Exception as e:
-        logger.error("[%s] lead update exception=%s", rid, e)
-    return False
+    """PATCH a lead; metadata_patch is merged into the existing metadata json (atomic in app/db)."""
+    return await db_leads.update_lead_with_metadata(lead_id, data, metadata_patch, rid=rid)
 
 
 async def find_recent_booking(lead_id: str | None, phone_e164: str | None, provider_id: int,
                               date_yyyy_mm_dd: str, start_min: int, within_minutes: int,
                               rid: str = "?") -> dict | None:
     """Scheduled v2 booking for the same lead (or phone, when no lead) + clinician starting within N min."""
-    params = [
-        ("tebra_provider_id", f"eq.{int(provider_id)}"),
-        ("appointment_date", f"eq.{date_yyyy_mm_dd}"),
-        ("status", "in.(scheduled,confirmed)"),
-        ("select", "id,tebra_appointment_id,tebra_patient_id,appointment_date,appointment_time,location,"
-                   "provider_name,visit_type,duration_minutes"),
-    ]
-    if lead_id:
-        params.append(("lead_id", f"eq.{lead_id}"))
-    elif phone_e164:
-        params.append(("patient_phone", f"eq.{phone_e164}"))
-    else:
+    if not lead_id and not phone_e164:
         return None
-    rows = await _sb_get("appointments", params, rid) or []
+    rows = await db_appointments.fetch_v2_bookings_for_day(provider_id, date_yyyy_mm_dd, lead_id=lead_id,
+                                                           phone_e164=phone_e164, rid=rid) or []
     for row in rows:
         t = str(row.get("appointment_time") or "")
         try:
@@ -267,41 +252,31 @@ async def find_recent_booking(lead_id: str | None, phone_e164: str | None, provi
 
 async def fetch_appointment(appointment_id: str | None = None, tebra_appointment_id: str | None = None,
                             rid: str = "?") -> dict | None:
-    params = [("select", "id,lead_id,tebra_appointment_id,status,appointment_date,appointment_time,"
-                         "tebra_provider_id,location")]
-    if appointment_id:
-        params.append(("id", f"eq.{appointment_id}"))
-    elif tebra_appointment_id:
-        params.append(("tebra_appointment_id", f"eq.{tebra_appointment_id}"))
-    else:
-        return None
-    rows = await _sb_get("appointments", params, rid)
-    return rows[0] if rows else None
+    return await db_appointments.fetch_appointment(appointment_id, tebra_appointment_id, rid=rid)
 
 
 async def fetch_appointment_by_tebra(tebra_appointment_id, rid: str = "?") -> dict | None:
     """Newest appointments row for a Tebra ID, with the fields inbound reschedule / cancel need."""
-    rows = await _sb_get("appointments", [
-        ("tebra_appointment_id", f"eq.{tebra_appointment_id}"),
-        ("select", "id,lead_id,tebra_appointment_id,tebra_patient_id,status,appointment_date,appointment_time,"
-                   "tebra_provider_id,provider_name,location,service,visit_type,duration_minutes,"
-                   "patient_name,patient_phone,rescheduled_from_id"),
-        ("order", "created_at.desc"),
-        ("limit", "1"),
-    ], rid)
-    return rows[0] if rows else None
+    return await db_appointments.fetch_appointment_by_tebra(tebra_appointment_id, rid=rid)
+
+
+async def fetch_appointments_by_tebra_many(tebra_ids: list, rid: str = "?") -> dict[str, dict]:
+    """{tebra id: newest appointments row} for many Tebra IDs — one query when app/db has the batch
+    function, else the single lookups in parallel. Missing IDs are left out."""
+    ids = [str(t) for t in dict.fromkeys(tebra_ids) if t]
+    if not ids:
+        return {}
+    batch = getattr(db_appointments, "fetch_by_tebra_ids", None)
+    if batch is not None:
+        rows = await batch(ids, rid=rid)
+        return {str(k): v for k, v in (rows or {}).items() if v}
+    rows = await asyncio.gather(*(fetch_appointment_by_tebra(t, rid) for t in ids))
+    return {t: r for t, r in zip(ids, rows) if r}
 
 
 async def fetch_rescheduled_child(old_appointment_id: str, rid: str = "?") -> dict | None:
     """The appointments row created by a reschedule of old_appointment_id (idempotent replies)."""
-    rows = await _sb_get("appointments", [
-        ("rescheduled_from_id", f"eq.{old_appointment_id}"),
-        ("status", "in.(scheduled,confirmed)"),
-        ("select", "id,tebra_appointment_id,tebra_patient_id,appointment_date,appointment_time,"
-                   "tebra_provider_id,provider_name,location,visit_type"),
-        ("limit", "1"),
-    ], rid)
-    return rows[0] if rows else None
+    return await db_appointments.fetch_rescheduled_child(old_appointment_id, rid=rid)
 
 
 # ─── Existing appointment (inbound reschedule / cancel / lookup) ─────────────
@@ -318,22 +293,29 @@ def _utc(v) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
+_NOT_GIVEN = object()
+
+
 async def appointment_details(tebra_appointment_id, la_date: str | None = None, rid: str = "?",
-                              live_cache: dict | None = None) -> dict | None:
+                              live_cache: dict | None = None, cache_row=_NOT_GIVEN) -> dict | None:
     """
     Who / where / when of ONE existing Tebra appointment, for inbound reschedule, cancel and lookup.
     Clinician comes from the Tebra resources (ResourceTypeID 1), never from GetAppointment's ProviderId
     (that falls back to the .env default). Order: calendar copy -> LIVE practice rows for that date.
     la_date: clinic date of the visit (needed for the live fallback). live_cache: {date: rows} per request.
+    cache_row: the calendar-copy row already read (None = not in the copy); skips the cache read.
     Returns {"tebra_appointment_id", "provider_id", "location_id", "start_utc", "end_utc", "duration",
              "status", "patient_id", "source"} or None.
     """
     tid = str(tebra_appointment_id).strip()
     row = None
-    try:
-        row = await calendar_store.get_tebra_appointment(tid, rid)
-    except calendar_store.CalendarStoreError as e:
-        logger.warning("[%s] appointment_details cache read failed: %s", rid, e)
+    if cache_row is not _NOT_GIVEN:
+        row = cache_row
+    else:
+        try:
+            row = await calendar_store.get_tebra_appointment(tid, rid)
+        except calendar_store.CalendarStoreError as e:
+            logger.warning("[%s] appointment_details cache read failed: %s", rid, e)
     source = "cache"
     if not row or not row.get("tebra_provider_id"):
         if not la_date:
@@ -368,3 +350,30 @@ async def appointment_details(tebra_appointment_id, la_date: str | None = None, 
         "patient_id": str(pid) if pid else None,
         "source": source,
     }
+
+
+async def appointment_details_many(items: list[tuple[str, str | None]], rid: str = "?") -> dict[str, dict | None]:
+    """appointment_details() for many visits [(tebra id, clinic date)]: the calendar copy is read in ONE query
+    when calendar_store has the batch function (else single reads in parallel); only visits missing from the
+    copy go to the LIVE fallback, one after another so they share the per-date practice list."""
+    tids = [str(t).strip() for t, _ in items]
+    rows: dict = {}
+    batch = getattr(calendar_store, "get_tebra_appointments_by_ids", None)
+    try:
+        if batch is not None:
+            rows = await batch(tids, rid=rid)
+        else:
+            got = await asyncio.gather(*(calendar_store.get_tebra_appointment(t, rid) for t in tids))
+            rows = {calendar_store.appointment_key(t): r for t, r in zip(tids, got) if r}
+    except calendar_store.CalendarStoreError as e:
+        logger.warning("[%s] appointment_details_many cache read failed: %s", rid, e)
+        rows = None
+    out: dict[str, dict | None] = {}
+    live_cache: dict = {}
+    for tid, la_date in zip(tids, (d for _, d in items)):
+        if rows is None:     # copy unreadable: same path as a failed single read
+            out[tid] = await appointment_details(tid, la_date, rid, live_cache=live_cache, cache_row=None)
+        else:
+            out[tid] = await appointment_details(tid, la_date, rid, live_cache=live_cache,
+                                                 cache_row=rows.get(calendar_store.appointment_key(tid)))
+    return out

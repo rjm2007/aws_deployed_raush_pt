@@ -15,27 +15,31 @@
 #   to avoid sending the same intro SMS multiple times across restarts.
 #
 # ENV
-# - SUPABASE_URL, SUPABASE_API_KEY
+# - SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY (or SUPABASE_API_KEY); DB_BACKEND=pg uses DATABASE_URL
 # - TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
-# - Optional: LEADS_SMS_POLL_SECONDS (default 10; clamped 5–300)
+# - Optional: LEADS_SMS_POLL_SECONDS (default 30; clamped 5–300). Keep it below LEADS_NEW_LEAD_SMS_GRACE_SECONDS
+#   (scheduler_leads waits that long for the intro text before calling a new lead anyway).
 # - Optional: LEADS_SMS_BATCH_SIZE (default 25)
 # - Optional: LEADS_SMS_DRY_RUN=1 (log only, no Twilio send, no notification_log insert)
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
 import base64
-import logging
 import os
 import re
 from datetime import datetime, timezone
 
-import httpx
 from dotenv import load_dotenv
 
 load_dotenv()
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_API_KEY = os.getenv("SUPABASE_API_KEY")
+from app.core.http import get_client  # noqa: E402
+from app.core.logger import mask_phone, scrub, setup_file_logger  # noqa: E402
+from app.db import backend_name, check_server_key  # noqa: E402
+from app.db import leads as db_leads  # noqa: E402
+from app.db import notifications as db_notifications  # noqa: E402
+from app.db import sms as db_sms  # noqa: E402
+
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
 TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER")
@@ -51,37 +55,15 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
-POLL_SECONDS = max(5, min(300, _int_env("LEADS_SMS_POLL_SECONDS", 10)))
+POLL_SECONDS = max(5, min(300, _int_env("LEADS_SMS_POLL_SECONDS", 30)))
+# Same env + default as scheduler_leads.py: how long a new lead is left alone for the intro text.
+NEW_LEAD_SMS_GRACE_SECONDS = _int_env("LEADS_NEW_LEAD_SMS_GRACE_SECONDS", 60)
 BATCH_SIZE = max(1, min(200, _int_env("LEADS_SMS_BATCH_SIZE", 25)))
 DRY_RUN = (os.getenv("LEADS_SMS_DRY_RUN") or "").strip().lower() in ("1", "true", "yes")
 
 NOTIFICATION_TYPE = "sms_lead_intro"
 
-SUPABASE_HEADERS = {
-    "apikey": SUPABASE_API_KEY,
-    "Authorization": f"Bearer {SUPABASE_API_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation",
-}
-
-
-def _setup_logger() -> logging.Logger:
-    os.makedirs("logs", exist_ok=True)
-    logger = logging.getLogger("scheduler_leads_sms")
-    logger.setLevel(logging.INFO)
-    if logger.handlers:
-        return logger
-    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
-    fh = logging.FileHandler("logs/scheduler_leads_sms.log", encoding="utf-8")
-    fh.setFormatter(fmt)
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    logger.addHandler(fh)
-    logger.addHandler(sh)
-    return logger
-
-
-logger = _setup_logger()
+logger = setup_file_logger("scheduler_leads_sms", "scheduler_leads_sms.log", stream=True)
 
 
 def now_iso() -> str:
@@ -125,101 +107,13 @@ def build_intro_sms(lead: dict) -> str:
     return msg.strip()
 
 
-async def supabase_get(path: str) -> list:
-    url = f"{SUPABASE_URL}{path}"
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.get(url, headers=SUPABASE_HEADERS)
-            if r.status_code == 200:
-                data = r.json()
-                return data if isinstance(data, list) else []
-            logger.warning("supabase_get status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return []
-    except (httpx.TimeoutException, httpx.TransportError) as e:
-        logger.warning("supabase_get transient error: %s", e)
-        return []
-    except Exception as e:
-        logger.exception("supabase_get exception: %s", e)
-        return []
-
-
-async def supabase_insert_notification_log(row: dict) -> bool:
-    url = f"{SUPABASE_URL}/rest/v1/notification_log"
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(url, headers=SUPABASE_HEADERS, json=row)
-            if r.status_code in (200, 201):
-                return True
-            logger.warning("insert_notification_log status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return False
-    except (httpx.TimeoutException, httpx.TransportError) as e:
-        logger.warning("insert_notification_log transient error: %s", e)
-        return False
-    except Exception as e:
-        logger.exception("insert_notification_log exception: %s", e)
-        return False
-
-
-async def supabase_insert_sms_conversation(row: dict) -> bool:
-    """
-    Insert a row into `public.sms_conversations`.
-    Kept intentionally minimal: we only set fields we actually know.
-    """
-    url = f"{SUPABASE_URL}/rest/v1/sms_conversations"
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(url, headers=SUPABASE_HEADERS, json=row)
-            if r.status_code in (200, 201):
-                return True
-            logger.warning("insert_sms_conversation status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return False
-    except (httpx.TimeoutException, httpx.TransportError) as e:
-        logger.warning("insert_sms_conversation transient error: %s", e)
-        return False
-    except Exception as e:
-        logger.exception("insert_sms_conversation exception: %s", e)
-        return False
-
-
-async def supabase_patch(path: str, data: dict) -> bool:
-    url = f"{SUPABASE_URL}{path}"
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.patch(url, headers=SUPABASE_HEADERS, json=data)
-            if r.status_code in (200, 204):
-                return True
-            logger.warning("supabase_patch status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return False
-    except (httpx.TimeoutException, httpx.TransportError) as e:
-        logger.warning("supabase_patch transient error: %s", e)
-        return False
-    except Exception as e:
-        logger.exception("supabase_patch exception: %s", e)
-        return False
-
-
-async def already_sent_for_lead(lead_id: str) -> bool:
-    try:
-        rows = await supabase_get(
-            "/rest/v1/notification_log"
-            f"?lead_id=eq.{lead_id}"
-            f"&notification_type=eq.{NOTIFICATION_TYPE}"
-            "&channel=eq.sms"
-            "&status=eq.sent"
-            "&select=id&limit=1"
-        )
-        return bool(rows)
-    except Exception:
-        return False
-
-
 async def twilio_send_sms(to_phone: str, body: str) -> tuple[bool, str | None, str | None]:
     if not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN or not TWILIO_FROM_NUMBER:
         return False, None, "Twilio not configured"
 
     to_e164 = _format_phone_e164(to_phone)
     if not to_e164:
-        return False, None, f"Invalid destination phone: {to_phone!r}"
+        return False, None, f"Invalid destination phone: {mask_phone(to_phone)}"
 
     from_e164 = _format_phone_e164(TWILIO_FROM_NUMBER) or TWILIO_FROM_NUMBER
     url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
@@ -228,17 +122,17 @@ async def twilio_send_sms(to_phone: str, body: str) -> tuple[bool, str | None, s
     data = {"To": to_e164, "From": from_e164, "Body": body}
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            r = await client.post(url, headers=headers, data=data)
-            if r.status_code in (200, 201):
-                sid = (r.json() or {}).get("sid")
-                return True, sid, None
-            return False, None, f"Twilio status={r.status_code} body={(r.text or '')[:200]}"
+        r = await get_client("twilio").post(url, headers=headers, data=data, timeout=20.0)
+        if r.status_code in (200, 201):
+            sid = (r.json() or {}).get("sid")
+            return True, sid, None
+        return False, None, f"Twilio status={r.status_code} body={scrub((r.text or '')[:200])}"
     except Exception as e:
-        return False, None, f"Twilio exception: {e}"
+        return False, None, f"Twilio exception: {type(e).__name__}"
 
 
-async def send_intro_for_lead(lead: dict) -> None:
+async def send_intro_for_lead(lead: dict, already_sent: set[str] | None = None) -> None:
+    """already_sent: lead IDs with a sent intro (one batched query per poll). None = check this lead alone."""
     lead_id = lead.get("id")
     phone = lead.get("phone") or ""
     if not lead_id or not phone:
@@ -248,24 +142,22 @@ async def send_intro_for_lead(lead: dict) -> None:
     if not phone_e164:
         return
 
-    if await already_sent_for_lead(lead_id):
+    if already_sent is None:
+        already_sent = await db_notifications.lead_ids_already_sent([lead_id], NOTIFICATION_TYPE)
+        if already_sent is None:
+            return   # can't check -> don't risk a duplicate text
+    if str(lead_id) in already_sent:
         return
 
     body = build_intro_sms(lead)
-    logger.info(
-        "lead_intro candidate lead_id=%s phone=%s e164=%s dry_run=%s",
-        lead_id,
-        phone,
-        phone_e164,
-        DRY_RUN,
-    )
+    logger.info("lead_intro candidate lead_id=%s phone=%s dry_run=%s", lead_id, mask_phone(phone_e164), DRY_RUN)
 
     if DRY_RUN:
-        logger.info("DRY_RUN sms body=%r", body)
+        logger.info("DRY_RUN sms lead_id=%s body_len=%s", lead_id, len(body))
         return
 
     ok, sid, err = await twilio_send_sms(phone_e164, body)
-    await supabase_insert_notification_log(
+    await db_notifications.insert(
         {
             "lead_id": lead_id,
             "appointment_id": None,
@@ -274,14 +166,14 @@ async def send_intro_for_lead(lead: dict) -> None:
             "status": "sent" if ok else "failed",
             "vapi_call_id": None,
             "payload": {"to": phone, "twilio_sid": sid, "error": err},
-            "sent_at": datetime.utcnow().isoformat() if ok else None,
+            "sent_at": now_iso() if ok else None,
         }
     )
     logger.info("lead_intro sms ok=%s sid=%s err=%s lead_id=%s", ok, sid, err, lead_id)
 
     # Save what we sent into the SMS conversation table (future multi-turn context).
     if ok:
-        await supabase_insert_sms_conversation(
+        await db_sms.insert_message(
             {
                 "phone_number": phone_e164,
                 "lead_id": lead_id,
@@ -295,49 +187,58 @@ async def send_intro_for_lead(lead: dict) -> None:
             }
         )
         # Move lead to message_sent so the call scheduler knows to call after the delay.
-        await supabase_patch(
-            f"/rest/v1/leads?id=eq.{lead_id}",
+        await db_leads.update_lead(
+            lead_id,
             {
                 "queue_status": "message_sent",
                 "sms_sent_at": now_iso(),
                 "updated_at": now_iso(),
             },
+            rid="intro",
         )
         logger.info("lead_intro moved to message_sent lead_id=%s", lead_id)
     else:
         # Try only once: move the lead out of `new` so it won't be retried on the next poll.
-        await supabase_patch(
-            f"/rest/v1/leads?id=eq.{lead_id}",
+        await db_leads.update_lead(
+            lead_id,
             {
                 "queue_status": "manual_follow_up",
                 "notes": f"[sms_lead_intro_failed] {err}",
                 "updated_at": now_iso(),
             },
+            rid="intro",
         )
 
 
 async def poll_once() -> None:
-    leads = await supabase_get(
-        "/rest/v1/leads"
-        "?queue_status=eq.new"
-        "&select=id,full_name,phone,service_of_interest,preferred_location,created_at"
-        "&order=created_at.asc"
-        f"&limit={BATCH_SIZE}"
-    )
+    """1 query for new leads + 1 batched dedupe query (was 1 + one per lead)."""
+    leads = await db_leads.fetch_new_leads(BATCH_SIZE)
     if not leads:
         return
-    await asyncio.gather(*[send_intro_for_lead(l) for l in leads])
+    already = await db_notifications.lead_ids_already_sent([l.get("id") for l in leads], NOTIFICATION_TYPE)
+    if already is None:
+        return   # dedupe unknown -> try again next poll instead of risking duplicate texts
+    await asyncio.gather(*[send_intro_for_lead(l, already) for l in leads])
 
 
 async def main() -> None:
+    check_server_key(logger)   # ERROR log if SUPABASE_SERVICE_ROLE_KEY is unset (bug 1)
     missing = []
-    for k in ("SUPABASE_URL", "SUPABASE_API_KEY", "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER"):
+    for k in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_FROM_NUMBER"):
         if not os.getenv(k):
             missing.append(k)
+    if backend_name() == "pg":
+        if not os.getenv("DATABASE_URL"):
+            missing.append("DATABASE_URL")
+    elif not (os.getenv("SUPABASE_URL") and (os.getenv("SUPABASE_API_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY"))):
+        missing.append("SUPABASE_URL/SUPABASE key")
     if missing:
         logger.error("STARTUP ERROR missing env vars: %s", missing)
         return
 
+    if POLL_SECONDS >= NEW_LEAD_SMS_GRACE_SECONDS:
+        logger.warning("LEADS_SMS_POLL_SECONDS=%s >= LEADS_NEW_LEAD_SMS_GRACE_SECONDS=%s — new leads may be called "
+                       "before their intro text is sent", POLL_SECONDS, NEW_LEAD_SMS_GRACE_SECONDS)
     logger.info(
         "[scheduler_leads_sms] starting poll_seconds=%s batch=%s dry_run=%s",
         POLL_SECONDS,

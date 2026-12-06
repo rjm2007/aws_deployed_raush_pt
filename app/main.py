@@ -5,13 +5,33 @@
 #   uvicorn app.main:app --reload --port 8000
 #
 # (Run this command from the fastapi/ project root directory)
+#
+# ONE uvicorn worker only: booking locks and caches are per process (see Dockerfile CMD).
 # ─────────────────────────────────────────────────────────────────────────────
+
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 from app.api import availability, appointments, booking_v2, booking_v2_inbound, faq, leads, system
+from app.core.http import close_clients
+from app.core.logger import logger
+from app.db import check_server_key, close_db, init_db
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    check_server_key(logger)   # ERROR log if SUPABASE_SERVICE_ROLE_KEY is unset (bug 1)
+    await init_db()            # pg pool (no-op for the default REST backend)
+    try:
+        yield
+    finally:
+        await close_db()
+        await close_clients()  # shared keep-alive HTTP clients (Supabase, Tebra, Twilio, Vapi)
+
 
 app = FastAPI(
+    lifespan=lifespan,
     title="Rausch PT Tebra API",
     description=(
         "Backend API for Rausch Physical Therapy.\n\n"

@@ -155,7 +155,10 @@ def _setup(monkeypatch, row):
         writes.append({"call_log": kw})
         return True
 
-    monkeypatch.setattr(leads_api.httpx, "AsyncClient", lambda *a, **k: _Client(row))
+    async def fake_fetch_lead(lead_id, columns=None, rid="?"):   # leads.py reads the lead through app/db
+        return row
+
+    monkeypatch.setattr(leads_api.db_leads, "fetch_lead", fake_fetch_lead)
     monkeypatch.setattr(leads_api, "supabase_update_lead", fake_update)
     monkeypatch.setattr(leads_api.booking_v2_service, "update_lead", fake_meta_update)
     monkeypatch.setattr(leads_api, "_insert_call_log", fake_log)

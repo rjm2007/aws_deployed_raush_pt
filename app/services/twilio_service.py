@@ -2,9 +2,9 @@ import base64
 import re
 from typing import Optional
 
-import httpx
-
 from app.core.config import TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
+from app.core.http import get_client
+from app.utils.log_safe import mask_phone
 
 
 def _format_phone_e164(phone: str | None) -> str | None:
@@ -40,7 +40,7 @@ async def twilio_send_sms(to_phone: str | None, body: str) -> tuple[bool, Option
 
     to_e164 = _format_phone_e164(to_phone)
     if not to_e164:
-        return False, None, f"Invalid destination phone number: {to_phone!r}"
+        return False, None, f"Invalid destination phone number: {mask_phone(to_phone)}"
 
     from_e164 = _format_phone_e164(TWILIO_FROM_NUMBER) or TWILIO_FROM_NUMBER
 
@@ -57,12 +57,16 @@ async def twilio_send_sms(to_phone: str | None, body: str) -> tuple[bool, Option
     }
 
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            r = await client.post(url, headers=headers, data=data)
-            if r.status_code in (200, 201):
-                sid = (r.json() or {}).get("sid")
-                return True, sid, None
-            return False, None, f"Twilio error status={r.status_code} body={r.text[:300]}"
+        r = await get_client("twilio").post(url, headers=headers, data=data, timeout=15.0)
+        if r.status_code in (200, 201):
+            sid = (r.json() or {}).get("sid")
+            return True, sid, None
+        # Twilio error bodies can echo the destination number: keep only the error code + a masked number
+        try:
+            err = r.json() or {}
+        except ValueError:
+            err = {}
+        return False, None, f"Twilio error status={r.status_code} code={err.get('code')} to={mask_phone(to_e164)}"
     except Exception as e:
-        return False, None, f"Twilio exception: {e}"
+        return False, None, f"Twilio exception: {type(e).__name__}"
 

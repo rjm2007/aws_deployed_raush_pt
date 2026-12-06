@@ -45,9 +45,12 @@ def fake(monkeypatch):
         state["tebra_calls"] += 1
         return {"ok": True, "rows": [], "error": None}
 
-    async def patient(first, last, phone, gender, rid="?"):
+    async def patient(first, last, phone, gender, rid="?", found=None):
         state["tebra_calls"] += 1
         return {"ok": True, "patient_id": "555", "created": True, "error": None}
+
+    async def matches(first, last, rid="?"):     # read-only patient search (runs with the live check)
+        return {"ok": True, "error": None, "patients": []}
 
     async def create(patient_id, loc, date_s, time_s, reason, rid, provider_id=None, duration_minutes=None, notes=None):
         state["tebra_calls"] += 1
@@ -72,6 +75,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(api.svc, "find_recent_booking", recent)
     monkeypatch.setattr(api.svc, "live_provider_rows", live)
     monkeypatch.setattr(api.svc, "resolve_patient", patient)
+    monkeypatch.setattr(api.svc, "find_patient_matches", matches)
     monkeypatch.setattr(api.svc, "update_lead", noop)
     monkeypatch.setattr(api, "create_appointment_in_tebra", create)
     monkeypatch.setattr(api.calendar_store, "insert_tebra_appointment", insert_cache)

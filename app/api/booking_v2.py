@@ -61,7 +61,10 @@ from app.utils.booking_v2_logic import (
     resolve_clinic,
     spoken_day,
 )
+from app.utils.keyed_lock import KeyedLocks
+from app.utils.log_safe import safe_args
 from app.utils.parser import build_vapi_response, coerce_vapi_tool_arguments, extract_vapi_caller_number_from_body
+from app.utils.timing import StepTimer
 from app.utils.time_utils import (
     closed_day_reason, format_12hr, get_location_hours, la_to_utc, now_la, parse_time_to_24hr,
 )
@@ -74,7 +77,9 @@ _NO_PREF = {"", "any", "anyone", "no", "none", "no preference", "earliest", "who
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # One in-flight booking per (lead/phone, clinician, date): a Vapi retry waits, then hits idempotency.
-_BOOKING_LOCKS: dict[tuple, asyncio.Lock] = {}
+# In-process only (and so are the pending confirms below): the API must run with ONE uvicorn worker.
+# Locks are dropped again when nobody holds or waits for them (bug 9).
+_BOOKING_LOCKS = KeyedLocks()
 
 # Two-step booking (MP11): first create call only records a pending confirm; the agent must read back,
 # get a clear yes, and call again with confirmed=true. (who, clinician, date, start_min) -> monotonic time.
@@ -264,9 +269,10 @@ async def check_availability_v2(request: Request):
     rid = str(uuid4())[:8]
     tool_call_id = None
     inbound = False
+    timer = StepTimer(rid, "v2/check-availability")
     try:
         args, tool_call_id, raw_body = await _parse(request)
-        logger.info("[%s] ======== v2/check-availability START ======== args=%s", rid, args)
+        logger.info("[%s] ======== v2/check-availability START ======== args=%s", rid, safe_args(args))
 
         lead_id = _lead_id(args.get("lead_id"))
         inbound = _is_inbound(raw_body, lead_id)
@@ -277,12 +283,14 @@ async def check_availability_v2(request: Request):
         location, service = _clean(args.get("location")), _clean(args.get("service"))
         lead = None
         if lead_id and (not location or not service):
-            lead = await svc.fetch_lead(lead_id, rid)
+            lead, ref = await asyncio.gather(svc.fetch_lead(lead_id, rid), svc.load_reference_safe(rid))
+            ref = svc.unwrap(ref)
             if lead:
                 location = location or lead.get("preferred_location")
                 service = service or lead.get("service_of_interest")
-
-        ref = await svc.load_reference(rid)
+        else:
+            ref = await svc.load_reference(rid)
+        timer.mark("lead+ref")
         clinic = resolve_clinic(location, ref["clinics"])
         if not clinic:
             names = ", ".join(clinic_label(c) for c in ref["clinics"])
@@ -403,6 +411,7 @@ async def check_availability_v2(request: Request):
         else:
             d0, d1 = today.isoformat(), last_day.isoformat()
         slots = await svc.open_slots_for(ref, target, provider_ids, duration, d0, d1, gender=use_gender, rid=rid)
+        timer.mark("slots")
         if use_gender and not slots:
             notes.append(f"There are no openings with a {gender} clinician in that range, so these are with anyone.")
             use_gender = None
@@ -506,6 +515,8 @@ async def check_availability_v2(request: Request):
     except Exception as e:
         logger.exception("[%s] Error in /v2/check-availability: %s", rid, e)
         return build_vapi_response(tool_call_id, "Sorry, I had trouble checking availability. Please try again.")
+    finally:
+        timer.done()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -542,12 +553,18 @@ async def _alternatives(ref, clinic, pid, service_line, duration, date_s, start_
 async def create_appointment_v2(request: Request):
     rid = str(uuid4())[:8]
     tool_call_id = None
+    timer = StepTimer(rid, "v2/create-appointment")
     try:
         args, tool_call_id, raw_body = await _parse(request)
-        logger.info("[%s] ======== v2/create-appointment START ======== args=%s", rid, args)
+        logger.info("[%s] ======== v2/create-appointment START ======== args=%s", rid, safe_args(args))
 
         lead_id = _lead_id(args.get("lead_id"))
-        lead = await svc.fetch_lead(lead_id, rid) if lead_id else None
+        # lead + reference data in parallel; a reference error is only raised where it was before (after validation)
+        if lead_id:
+            lead, ref_or_err = await asyncio.gather(svc.fetch_lead(lead_id, rid), svc.load_reference_safe(rid))
+        else:
+            lead, ref_or_err = None, await svc.load_reference_safe(rid)
+        timer.mark("lead+ref")
         name = _clean(args.get("name")) or (lead or {}).get("full_name")
         phone = _clean(args.get("phone")) or (lead or {}).get("phone")
         inbound = _is_inbound(raw_body, lead_id)
@@ -581,7 +598,7 @@ async def create_appointment_v2(request: Request):
         if start_min % 30:
             return build_vapi_response(tool_call_id, "Appointments start on the hour or half hour. Use a time from check_availability.")
 
-        ref = await svc.load_reference(rid)
+        ref = svc.unwrap(ref_or_err)
         clinic = resolve_clinic(location, ref["clinics"])
         if not clinic:
             return build_vapi_response(tool_call_id, f"I couldn't tell which clinic '{location}' is. Use the location from check_availability.")
@@ -601,10 +618,15 @@ async def create_appointment_v2(request: Request):
         end_min = start_min + vt["minutes"]
 
         lock_key = (lead_id or e164, pid, date_s)
-        lock = _BOOKING_LOCKS.setdefault(lock_key, asyncio.Lock())
-        async with lock:
+        async with _BOOKING_LOCKS.hold(lock_key):
+            # ── 1+2 read in parallel: idempotency row + engine slots (an engine error only counts when it is used) ──
+            existing, open_now = await asyncio.gather(
+                svc.find_recent_booking(lead_id, e164, pid, date_s, start_min, V2_IDEMPOTENCY_MINUTES, rid),
+                svc.open_slots_for(ref, clinic, {pid}, vt["minutes"], date_s, date_s, rid=rid),
+                return_exceptions=True)
+            timer.mark("idem+engine")
+            existing = svc.unwrap(existing)
             # ── 1. Idempotency: same lead (or phone) + clinician + start within 10 min ──
-            existing = await svc.find_recent_booking(lead_id, e164, pid, date_s, start_min, V2_IDEMPOTENCY_MINUTES, rid)
             if existing:
                 et = str(existing.get("appointment_time") or "00:00")
                 logger.info("[%s] v2/create IDEMPOTENT existing appt=%s tebra=%s", rid, existing["id"], existing.get("tebra_appointment_id"))
@@ -614,7 +636,7 @@ async def create_appointment_v2(request: Request):
                     existing["id"], existing.get("tebra_appointment_id"), existing.get("tebra_patient_id"), None))
 
             # ── 2. Slot must be open in the engine (clinic hours, clinician hours, cache, window) ──
-            open_now = await svc.open_slots_for(ref, clinic, {pid}, vt["minutes"], date_s, date_s, rid=rid)
+            open_now = svc.unwrap(open_now)
             if not any(s.start_min == start_min for s in open_now):
                 alts = await _alternatives(ref, clinic, pid, service_line, vt["minutes"], date_s, start_min, None, rid)
                 logger.info("[%s] v2/create slot not open in engine pid=%s %s %s", rid, pid, date_s, t)
@@ -638,8 +660,10 @@ async def create_appointment_v2(request: Request):
                     f"Shall I book that?\" Then stop and wait. Only after the caller's clear yes, call create_appointment_v2 again "
                     f"with the same arguments plus confirmed=true. If they say no or change their mind, don't book."))
 
-            # ── 3. LIVE Tebra check of this clinician + slot ──
-            live = await svc.live_provider_rows(pid, date_s, rid)
+            # ── 3. LIVE Tebra check of this clinician + slot, with the read-only patient search in parallel ──
+            live, found = await asyncio.gather(svc.live_provider_rows(pid, date_s, rid),
+                                               svc.find_patient_matches(first, last, rid))
+            timer.mark("live+patient_search")
             if not live["ok"]:
                 logger.error("[%s] v2/create live check failed: %s — not booking", rid, live["error"])
                 if lead_id:
@@ -662,8 +686,8 @@ async def create_appointment_v2(request: Request):
                     f"TAKEN: {format_12hr(*t)} on {spoken_day(date_s)} with {provider} was just booked by someone else. "
                     f"Alternatives: {options_sentence(alts)}. Ask which works, then book. " + ids_tag(alts, label, visit_type)))
 
-            # ── 4. Patient: reuse only on name + phone match ──
-            pat = await svc.resolve_patient(first, last, e164, gender, rid)
+            # ── 4. Patient: reuse only on name + phone match (search already done above) ──
+            pat = await svc.resolve_patient(first, last, e164, gender, rid, found=found)
             if not pat["ok"]:
                 logger.error("[%s] v2/create patient step failed: %s", rid, pat["error"])
                 return build_vapi_response(tool_call_id, "I'm having trouble creating the patient record. Tell the caller the front desk will call to finish booking. Do not say it is booked.")
@@ -691,22 +715,24 @@ async def create_appointment_v2(request: Request):
                                                     "tebra_patient_id": patient_id},
                                           {"handoff_reason": f"CreateAppointment failed: {str(result.get('error'))[:200]}"}, rid)
                 return build_vapi_response(tool_call_id, "I'm having a little trouble finishing the booking. Tell the caller the front desk will call them right back to confirm. Do not say it is booked.")
+            timer.mark("patient+create")
             tebra_id = result["appointment_id"]
             _PENDING_CONFIRMS.pop(confirm_key, None)
             _PENDING_LABELS.pop(confirm_key, None)
             logger.info("[%s] v2/create BOOKED tebra=%s patient=%s(created=%s) pid=%s %s %02d:%02d %smin",
                         rid, tebra_id, patient_id, pat["created"], pid, date_s, t[0], t[1], vt["minutes"])
 
-            # ── 6. Supabase: cache row, appointments row, lead ──
-            try:
-                await calendar_store.insert_tebra_appointment({
-                    "tebra_appointment_id": tebra_id, "tebra_provider_id": pid,
-                    "tebra_location_id": int(clinic["tebra_location_id"]), "start_at": start_utc, "end_at": end_utc,
-                    "duration_minutes": vt["minutes"], "status": "scheduled", "appt_type": "P",
-                    "tebra_patient_id": int(patient_id), "source": "ai_booking",
-                }, rid)
-            except calendar_store.CalendarStoreError as e:
-                logger.error("[%s] cache insert failed (sync will catch up): %s", rid, e)
+            # ── 6. Supabase: cache row, appointments row, lead — independent writes, in parallel ──
+            async def _cache_row():
+                try:
+                    await calendar_store.insert_tebra_appointment({
+                        "tebra_appointment_id": tebra_id, "tebra_provider_id": pid,
+                        "tebra_location_id": int(clinic["tebra_location_id"]), "start_at": start_utc, "end_at": end_utc,
+                        "duration_minutes": vt["minutes"], "status": "scheduled", "appt_type": "P",
+                        "tebra_patient_id": int(patient_id), "source": "ai_booking",
+                    }, rid)
+                except calendar_store.CalendarStoreError as e:
+                    logger.error("[%s] cache insert failed (sync will catch up): %s", rid, e)
 
             appt_row = {
                 "tebra_appointment_id": tebra_id, "tebra_patient_id": patient_id,
@@ -719,21 +745,25 @@ async def create_appointment_v2(request: Request):
             }
             if lead_id:
                 appt_row["lead_id"] = lead_id
-            sb = await supabase_insert_appointment(appt_row)
+
+            async def _lead_booked():
+                if lead_id:
+                    await svc.update_lead(lead_id, {"queue_status": "complete", "lead_outcome": "booked",
+                                                    "tebra_patient_id": patient_id},
+                                          {"booked_v2": {"tebra_appointment_id": tebra_id, "clinician_id": pid,
+                                                         "date": date_s, "time": f"{t[0]:02d}:{t[1]:02d}"}}, rid)
+
+            _, sb, _ = await asyncio.gather(_cache_row(), supabase_insert_appointment(appt_row), _lead_booked())
             sb_id = sb.get("id") if sb else None
             if not sb_id:
                 logger.error("[%s] appointments insert FAILED (Tebra booking OK tebra=%s)", rid, tebra_id)
-            if lead_id:
-                await svc.update_lead(lead_id, {"queue_status": "complete", "lead_outcome": "booked",
-                                                "tebra_patient_id": patient_id},
-                                      {"booked_v2": {"tebra_appointment_id": tebra_id, "clinician_id": pid,
-                                                     "date": date_s, "time": f"{t[0]:02d}:{t[1]:02d}"}}, rid)
+            timer.mark("writes")
 
             # ── 7. Confirmation SMS (never to +1555 test numbers). On a Vapi call it is held and sent
             #       after the call ends (end-of-call webhook), using the final state of the visit. ──
             if sb_id:
                 if e164.startswith(TEST_PHONE_PREFIXES):
-                    logger.info("[%s] SMS skipped for test number %s (appt=%s)", rid, e164, sb_id)
+                    logger.info("[%s] SMS skipped for test number (appt=%s)", rid, sb_id)
                 else:
                     await notify_appointment_sms(
                         rid=rid, appointment_id=sb_id, notification_type="sms_appointment_booked",
@@ -751,6 +781,8 @@ async def create_appointment_v2(request: Request):
     except Exception as e:
         logger.exception("[%s] Error in /v2/create-appointment: %s", rid, e)
         return build_vapi_response(tool_call_id, "Sorry, there was an error booking. Tell the caller the front desk will call them. Do not say it is booked.")
+    finally:
+        timer.done()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -768,7 +800,7 @@ async def cancel_appointment_v2(request: Request):
     tool_call_id = None
     try:
         args, tool_call_id, _ = await _parse(request)
-        logger.info("[%s] ======== v2/cancel-appointment START ======== args=%s", rid, args)
+        logger.info("[%s] ======== v2/cancel-appointment START ======== args=%s", rid, safe_args(args))
         tebra_id = _clean(args.get("tebra_appointment_id"))
         appt_id = _lead_id(args.get("appointment_id"))
         row = await svc.fetch_appointment(appt_id, None, rid) if appt_id else (
@@ -828,7 +860,7 @@ async def update_lead_v2(request: Request):
     tool_call_id = None
     try:
         args, tool_call_id, _ = await _parse(request)
-        logger.info("[%s] ======== v2/update-lead START ======== args=%s", rid, args)
+        logger.info("[%s] ======== v2/update-lead START ======== args=%s", rid, safe_args(args))
         lead_id = _lead_id(args.get("lead_id"))
         outcome = (_clean(args.get("outcome")) or "").lower().replace("-", "_").replace(" ", "_")
         outcome = _OUTCOME_ALIASES.get(outcome, outcome)

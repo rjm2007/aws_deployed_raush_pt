@@ -12,22 +12,24 @@
 
 import asyncio
 import base64
-import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 
-import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
 from zoneinfo import ZoneInfo
 
 load_dotenv()
 
-LA_TZ = ZoneInfo("America/Los_Angeles")
+from app.core.http import get_client  # noqa: E402
+from app.core.logger import mask_phone, scrub, setup_file_logger  # noqa: E402
+from app.db import appointments as db_appointments  # noqa: E402
+from app.db import backend_name, check_server_key  # noqa: E402
+from app.db import notifications as db_notifications  # noqa: E402
+from app.db import sms as db_sms  # noqa: E402
 
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_API_KEY = os.getenv("SUPABASE_API_KEY")
+LA_TZ = ZoneInfo("America/Los_Angeles")
 
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
@@ -48,32 +50,7 @@ MAX_CALLS_PER_RUN_2HR = int(os.getenv("REMINDER_2HR_MAX_CALLS_PER_RUN", "10"))
 BATCH_SIZE = int(os.getenv("REMINDER_BATCH_SIZE", "30"))
 
 
-def _setup_logger() -> logging.Logger:
-    os.makedirs("logs", exist_ok=True)
-    logger = logging.getLogger("scheduler_reminders")
-    logger.setLevel(logging.INFO)
-    if logger.handlers:
-        return logger
-
-    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
-    fh = logging.FileHandler("logs/scheduler_reminders.log", encoding="utf-8")
-    fh.setFormatter(fmt)
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    logger.addHandler(fh)
-    logger.addHandler(sh)
-    return logger
-
-
-logger = _setup_logger()
-
-
-SUPABASE_HEADERS = {
-    "apikey": SUPABASE_API_KEY,
-    "Authorization": f"Bearer {SUPABASE_API_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "return=representation",
-}
+logger = setup_file_logger("scheduler_reminders", "scheduler_reminders.log", stream=True)
 
 
 def now_utc() -> datetime:
@@ -153,35 +130,6 @@ def _appt_dt_local(appointment_date: str, appointment_time: str) -> datetime | N
         return None
 
 
-async def supabase_get(path: str) -> list:
-    url = f"{SUPABASE_URL}{path}"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(url, headers=SUPABASE_HEADERS)
-            if r.status_code == 200:
-                data = r.json()
-                return data if isinstance(data, list) else []
-            logger.warning("supabase_get status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return []
-    except Exception as e:
-        logger.exception("supabase_get exception: %s", e)
-        return []
-
-
-async def supabase_patch(path: str, data: dict) -> bool:
-    url = f"{SUPABASE_URL}{path}"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.patch(url, headers=SUPABASE_HEADERS, json=data)
-            if r.status_code in (200, 204):
-                return True
-            logger.warning("supabase_patch status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return False
-    except Exception as e:
-        logger.exception("supabase_patch exception: %s", e)
-        return False
-
-
 def _first_name(full_name: str | None) -> str:
     if not full_name or not str(full_name).strip():
         return "there"
@@ -250,7 +198,7 @@ async def twilio_send_sms(to_phone: str, body: str) -> tuple[bool, str | None, s
 
     e164 = format_phone(to_phone)
     if not e164:
-        return False, None, f"Invalid destination phone: {to_phone!r}"
+        return False, None, f"Invalid destination phone: {mask_phone(to_phone)}"
 
     from_e164 = format_phone(TWILIO_FROM_NUMBER) or TWILIO_FROM_NUMBER
     url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
@@ -259,32 +207,17 @@ async def twilio_send_sms(to_phone: str, body: str) -> tuple[bool, str | None, s
     data = {"To": e164, "From": from_e164, "Body": body}
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            r = await client.post(url, headers=headers, data=data)
-            if r.status_code in (200, 201):
-                sid = (r.json() or {}).get("sid")
-                logger.info("reminder_sms SUCCESS sid=%s phone=%s", sid, e164)
-                return True, sid, None
-            err = f"Twilio status={r.status_code} body={(r.text or '')[:300]}"
-            logger.warning("reminder_sms FAILED %s phone=%s", err, e164)
-            return False, None, err
+        r = await get_client("twilio").post(url, headers=headers, data=data, timeout=20.0)
+        if r.status_code in (200, 201):
+            sid = (r.json() or {}).get("sid")
+            logger.info("reminder_sms SUCCESS sid=%s phone=%s", sid, mask_phone(e164))
+            return True, sid, None
+        err = f"Twilio status={r.status_code} body={scrub((r.text or '')[:300])}"
+        logger.warning("reminder_sms FAILED %s phone=%s", err, mask_phone(e164))
+        return False, None, err
     except Exception as e:
-        logger.exception("reminder_sms exception phone=%s: %s", e164, e)
-        return False, None, f"Twilio exception: {e}"
-
-
-async def supabase_insert(path: str, row: dict) -> bool:
-    url = f"{SUPABASE_URL}{path}"
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.post(url, headers=SUPABASE_HEADERS, json=row)
-            if r.status_code in (200, 201):
-                return True
-            logger.warning("supabase_insert status=%s body=%s", r.status_code, (r.text or "")[:300])
-            return False
-    except Exception as e:
-        logger.exception("supabase_insert exception: %s", e)
-        return False
+        logger.warning("reminder_sms exception phone=%s: %s", mask_phone(e164), type(e).__name__)
+        return False, None, f"Twilio exception: {type(e).__name__}"
 
 
 async def send_reminder_sms(appt: dict, reminder_type: str) -> dict | None:
@@ -295,14 +228,13 @@ async def send_reminder_sms(appt: dict, reminder_type: str) -> dict | None:
     phone = appt.get("patient_phone") or ""
     e164 = format_phone(phone)
     if not e164:
-        logger.info("send_reminder_sms SKIP invalid phone=%r", phone)
+        logger.info("send_reminder_sms SKIP invalid phone=%s appt_id=%s", mask_phone(phone), appt.get("id"))
         return None
 
     body = build_reminder_sms(appt, reminder_type)
     ok, sid, err = await twilio_send_sms(e164, body)
 
-    await supabase_insert(
-        "/rest/v1/notification_log",
+    await db_notifications.insert(
         {
             "lead_id": appt.get("lead_id"),
             "appointment_id": appt.get("id"),
@@ -316,8 +248,7 @@ async def send_reminder_sms(appt: dict, reminder_type: str) -> dict | None:
     )
 
     if ok:
-        await supabase_insert(
-            "/rest/v1/sms_conversations",
+        await db_sms.insert_message(
             {
                 "phone_number": e164,
                 "lead_id": appt.get("lead_id"),
@@ -341,15 +272,7 @@ async def job_reminder_24hr():
 
     logger.info("── job_reminder_24hr START tomorrow=%s ──", tomorrow_date())
 
-    appointments = await supabase_get(
-        "/rest/v1/appointments"
-        "?reminder_sent_24hr=eq.false"
-        "&status=eq.scheduled"
-        f"&appointment_date=eq.{tomorrow_date()}"
-        "&select=id,lead_id,tebra_appointment_id,tebra_patient_id,patient_name,patient_phone,"
-        "appointment_date,appointment_time,location,service,reminder_sent_2hr"
-        f"&limit={BATCH_SIZE}"
-    )
+    appointments = await db_appointments.fetch_reminder_candidates("24hr", tomorrow_date(), BATCH_SIZE)
 
     if not appointments:
         logger.info("No 24hr reminders to send.")
@@ -380,7 +303,7 @@ async def job_reminder_24hr():
             logger.info("24hr SKIP appt_id=%s (2hr already sent)", appt_id)
             continue
 
-        marked = await supabase_patch(f"/rest/v1/appointments?id=eq.{appt_id}", {"reminder_sent_24hr": True, "updated_at": now_iso()})
+        marked = await db_appointments.set_reminder_flag(appt_id, "24hr", True, now_iso())
         if not marked:
             continue
 
@@ -388,7 +311,7 @@ async def job_reminder_24hr():
 
         if result is None:
             # revert so we can try later
-            await supabase_patch(f"/rest/v1/appointments?id=eq.{appt_id}", {"reminder_sent_24hr": False, "updated_at": now_iso()})
+            await db_appointments.set_reminder_flag(appt_id, "24hr", False, now_iso())
         else:
             calls_started += 1
 
@@ -404,15 +327,7 @@ async def job_reminder_2hr():
 
     logger.info("── job_reminder_2hr START today=%s ──", today_date())
 
-    appointments = await supabase_get(
-        "/rest/v1/appointments"
-        "?reminder_sent_2hr=eq.false"
-        "&status=in.(scheduled,confirmed)"
-        f"&appointment_date=eq.{today_date()}"
-        "&select=id,lead_id,tebra_appointment_id,tebra_patient_id,patient_name,patient_phone,"
-        "appointment_date,appointment_time,location,service,reminder_sent_24hr"
-        f"&limit={BATCH_SIZE}"
-    )
+    appointments = await db_appointments.fetch_reminder_candidates("2hr", today_date(), BATCH_SIZE)
 
     if not appointments:
         logger.info("No 2hr candidates fetched.")
@@ -450,14 +365,14 @@ async def job_reminder_2hr():
         if not appt_id or not phone:
             continue
 
-        marked = await supabase_patch(f"/rest/v1/appointments?id=eq.{appt_id}", {"reminder_sent_2hr": True, "updated_at": now_iso()})
+        marked = await db_appointments.set_reminder_flag(appt_id, "2hr", True, now_iso())
         if not marked:
             continue
 
         result = await send_reminder_sms(appt, "2hr")
 
         if result is None:
-            await supabase_patch(f"/rest/v1/appointments?id=eq.{appt_id}", {"reminder_sent_2hr": False, "updated_at": now_iso()})
+            await db_appointments.set_reminder_flag(appt_id, "2hr", False, now_iso())
         else:
             calls_started += 1
 
@@ -467,17 +382,21 @@ async def job_reminder_2hr():
 
 
 async def main():
+    check_server_key(logger)   # ERROR log if SUPABASE_SERVICE_ROLE_KEY is unset (bug 1)
     missing = [
         k
         for k in (
-            "SUPABASE_URL",
-            "SUPABASE_API_KEY",
             "TWILIO_ACCOUNT_SID",
             "TWILIO_AUTH_TOKEN",
             "TWILIO_FROM_NUMBER",
         )
         if not os.getenv(k)
     ]
+    if backend_name() == "pg":
+        if not os.getenv("DATABASE_URL"):
+            missing.append("DATABASE_URL")
+    elif not (os.getenv("SUPABASE_URL") and (os.getenv("SUPABASE_API_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY"))):
+        missing.append("SUPABASE_URL/SUPABASE key")
     if missing:
         logger.error("STARTUP ERROR missing env vars: %s", missing)
         return

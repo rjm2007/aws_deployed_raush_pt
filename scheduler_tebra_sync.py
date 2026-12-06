@@ -6,6 +6,7 @@
 #   - days 0-14  every TEBRA_SYNC_FAST_MINUTES (default 10)
 #   - days 15-60 every TEBRA_SYNC_SLOW_MINUTES (default 60)
 #   - removes rows that ended before today
+#   - keeps tebra_sync_log for TEBRA_SYNC_LOG_KEEP_DAYS (default 14), pruned by the slow job
 # Respects Tebra's 1 GetAppointments call/second (see app/services/tebra_service.py).
 # Logs: /code/logs/scheduler_tebra_sync.log (+ SOAP detail in logs/tebra_debug.log)
 #
@@ -13,7 +14,6 @@
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
-import logging
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -24,30 +24,16 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from app.core.config import AVAILABILITY_WINDOW_DAYS  # noqa: E402
-from app.services import tebra_sync  # noqa: E402
+from app.core.logger import setup_file_logger  # noqa: E402
+from app.db import backend_name, check_server_key  # noqa: E402
+from app.services import calendar_store, tebra_sync  # noqa: E402
 
 FAST_MINUTES = int(os.getenv("TEBRA_SYNC_FAST_MINUTES", "10"))
 SLOW_MINUTES = int(os.getenv("TEBRA_SYNC_SLOW_MINUTES", "60"))
+SYNC_LOG_KEEP_DAYS = int(os.getenv("TEBRA_SYNC_LOG_KEEP_DAYS", "14"))
 
 
-def _setup_logger() -> logging.Logger:
-    os.makedirs("logs", exist_ok=True)
-    logger = logging.getLogger("scheduler_tebra_sync")
-    logger.setLevel(logging.INFO)
-    if logger.handlers:
-        return logger
-
-    fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
-    fh = logging.FileHandler("logs/scheduler_tebra_sync.log", encoding="utf-8")
-    fh.setFormatter(fmt)
-    sh = logging.StreamHandler()
-    sh.setFormatter(fmt)
-    logger.addHandler(fh)
-    logger.addHandler(sh)
-    return logger
-
-
-logger = _setup_logger()
+logger = setup_file_logger("scheduler_tebra_sync", "scheduler_tebra_sync.log", stream=True)
 
 # Fast and slow runs never overlap (they share the Tebra rate limit anyway)
 _RUN_LOCK = asyncio.Lock()
@@ -79,6 +65,16 @@ async def job_slow():
             logger.info("[%s] slow sync %s", rid, _summary(res))
         except Exception as e:
             logger.exception("[%s] slow sync crashed: %s", rid, e)
+        await prune_sync_log(rid)
+
+
+async def prune_sync_log(rid: str) -> None:
+    """Retention: 1 row per run (~150/day) — keep SYNC_LOG_KEEP_DAYS days. Once per slow run (hourly)."""
+    try:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=SYNC_LOG_KEEP_DAYS)
+        await calendar_store.delete_sync_logs_before(cutoff, rid)
+    except Exception as e:
+        logger.warning("[%s] sync log retention failed: %s", rid, e)
 
 
 async def run_once() -> int:
@@ -88,8 +84,13 @@ async def run_once() -> int:
 
 
 async def main():
-    missing = [k for k in ("SUPABASE_URL", "SUPABASE_API_KEY", "CUSTOMER_KEY", "TEBRA_USER", "TEBRA_PASSWORD")
-               if not os.getenv(k)]
+    check_server_key(logger)   # ERROR log if SUPABASE_SERVICE_ROLE_KEY is unset (bug 1)
+    missing = [k for k in ("CUSTOMER_KEY", "TEBRA_USER", "TEBRA_PASSWORD") if not os.getenv(k)]
+    if backend_name() == "pg":
+        if not os.getenv("DATABASE_URL"):
+            missing.append("DATABASE_URL")
+    elif not (os.getenv("SUPABASE_URL") and (os.getenv("SUPABASE_API_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY"))):
+        missing.append("SUPABASE_URL/SUPABASE key")
     if missing:
         logger.error("STARTUP ERROR missing env vars: %s", missing)
         return

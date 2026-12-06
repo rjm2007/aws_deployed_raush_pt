@@ -123,8 +123,15 @@ def fake(monkeypatch):
         b = st["booked"]
         return b if b and b["_start"] == start_min else None
 
-    async def resolve_patient(first, last, phone, gender, rid="?"):
+    async def resolve_patient(first, last, phone, gender, rid="?", found=None):
         return {"ok": True, "patient_id": "555", "created": False, "error": None}
+
+    async def details_many(items, rid="?"):       # batch seam -> the per-visit fake (looked up at call time)
+        return {str(t): await api.svc.appointment_details(t, d, rid) for t, d in items}
+
+    async def by_tebra_many(tids, rid="?"):
+        rows = {str(t): await api.svc.fetch_appointment_by_tebra(t, rid) for t in tids}
+        return {t: r for t, r in rows.items() if r}
 
     async def sms(**kw):
         st["sms"].append(kw)
@@ -146,6 +153,9 @@ def fake(monkeypatch):
         monkeypatch.setattr(mod, "find_recent_booking", recent)
         monkeypatch.setattr(mod, "resolve_patient", resolve_patient)
         monkeypatch.setattr(mod, "update_lead", lead_update)
+        monkeypatch.setattr(mod, "find_patient_matches", patients)
+        monkeypatch.setattr(mod, "appointment_details_many", details_many)
+        monkeypatch.setattr(mod, "fetch_appointments_by_tebra_many", by_tebra_many)
     monkeypatch.setattr(api.calendar_store, "insert_tebra_appointment", noop)
     monkeypatch.setattr(api.calendar_store, "delete_tebra_appointment", noop)
     for mod in (api, inb):

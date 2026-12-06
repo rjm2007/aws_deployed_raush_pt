@@ -29,10 +29,14 @@ TWILIO_FROM_NUMBER  = os.getenv("TWILIO_FROM_NUMBER")  # E.164 recommended, e.g.
 # ─── Supabase Config ──────────────────────────────────────────────────────────
 SUPABASE_URL         = os.getenv("SUPABASE_URL")
 SUPABASE_API_KEY     = os.getenv("SUPABASE_API_KEY")
+# Backend = server-only key: the service-role key when set, else the old key (bug 1). The browser/anon key
+# belongs to the dashboard only; once migrations/rls_enable.sql is applied the anon key can no longer read PII.
+SUPABASE_SERVICE_ROLE_KEY = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+SUPABASE_SERVER_KEY  = SUPABASE_SERVICE_ROLE_KEY or SUPABASE_API_KEY
 SUPABASE_PRACTICE_ID = os.getenv("SUPABASE_PRACTICE_ID", "0ff191f3-0d09-4b43-ae7e-7515bae3f410")  # Rausch PT
 SUPABASE_HEADERS = {
-    "apikey":        SUPABASE_API_KEY,
-    "Authorization": f"Bearer {SUPABASE_API_KEY}",
+    "apikey":        SUPABASE_SERVER_KEY or "",
+    "Authorization": f"Bearer {SUPABASE_SERVER_KEY or ''}",
     "Content-Type":  "application/json",
     "Prefer":        "return=representation",
 }

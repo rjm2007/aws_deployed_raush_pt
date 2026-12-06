@@ -1,0 +1,94 @@
+{
+ "inbound_caller_lookup#1": {
+  "calls": {
+   "supabase": 2
+  },
+  "ms": 195,
+  "reply": "{\"found\":true,\"multiple_matches\":false,\"match_count\":1,\"candidate_names\":[\"Test Patient\"],\"message\":\"Returning caller Patient. Upcoming visit on 2026-11-16 at 15:00 at Dana Point - LATE: starts within 12 hours, can't be moved or cancelled by phone; call inbound_lookup_appointments_v2 before any transfer or callback about it.\",\"phone\":\"+17145550123\",\"lead_id\":\"11111111-2222-3333-4444-555555555555\",\"full_name\":\"Test Patient\",\"first_name\":\"Patient\",\"service_of_interest\":\"Physical Therapy\",\"preferred_location\":\"Dana Point\",\"tebra_patient_id\":null,\"recent_outreach\":false,\"leads\":[{\"lead_id\":\"11111111-2222-3333-4444-555555555555\",\"full_name\":\"Test Patient\",\"first_name\":\"Test\",\"service_of_interest\":\"Physical Therapy\",\"preferred_location\":\"Dana Point\",\"tebra_patient_id\":null}],\"has_upcoming_appointment\":true,\"next_appointment_id\":\"sb-late\",\"next_tebra_appointment_id\":\"40002\",\"next_appointment_date\":\"2026-11-16\",\"next_appointment_time\":\"15:00\",\"next_appointment_location\":\"Dana Point\",\"next_appointment_service\":\"Physical Therapy\",\"next_appointment_status\":\"scheduled\",\"upcoming\":[{\"appointment_id\":\"sb-late\",\"tebra_appointment_id\":\"40002\",\"date\":\"2026-11-16\",\"time\":\"15:00\",\"location\":\"Dana Point\",\"service\":\"Physical Therapy\",\"status\":\"scheduled\",\"patient_name\":\"Test Patient\"},{\"appointment_id\":\"sb-old\",\"tebra_appointment_id\":\"40001\",\"date\":\"2026-11-20\",\"time\":\"09:00\",\"location\":\"Dana Point\",\"service\":\"Physical Therapy\",\"status\":\"scheduled\",\"patient_name\":\"Test Patient\"}]}"
+ },
+ "late_change_reschedule#1": {
+  "calls": {
+   "supabase": 2,
+   "tebra": 1
+  },
+  "ms": 1039,
+  "reply": "LATE CHANGE: not changed. Their Monday, November 16 at 3:00 PM appointment starts within 12 hours, so it can't be moved by phone. Say: \"I'm sorry, but changes aren't permitted within 12 hours of your appointment start time, because that time was reserved exclusively for you, and late change or cancellation charges will apply. You're welcome to keep your appointment, or our front desk can help you with a late change.\" Then offer: keep it, or the front desk (transfer during phone hours, otherwise a callback). Do not look for new times, do not call reschedule_appointment_v2 or cancel_appointment_v2 for this visit again, never say it was moved or cancelled, and never waive or promise to waive the charge. At the end call update_inbound_status with crm_status manual_follow_up and a summary starting \"LATE CHANGE: wants to move Monday, November 16 at 3:00 PM\". [ids (do not read aloud): tebra_id:40002 late=yes]"
+ },
+ "update_inbound_status#1": {
+  "calls": {
+   "supabase": 1
+  },
+  "ms": 96,
+  "reply": "Inbound call call-1 saved with crm_status=complete."
+ },
+ "v2_check_availability#1": {
+  "calls": {
+   "supabase": 7
+  },
+  "ms": 341,
+  "reply": "Yes, 10:00 AM on Wednesday, November 18 is open with Clay Simons, or Sarah Young. Offer these (evaluation, 60 min) and book only after a clear yes. [ids (do not read aloud): location=Dana Point visit_type=evaluation | Clay Simons=3114 2026-11-18 10:00 | Sarah Young=3200 2026-11-18 10:00]"
+ },
+ "v2_create#1": {
+  "calls": {
+   "supabase": 8
+  },
+  "ms": 382,
+  "reply": "CONFIRM FIRST: not booked yet. Read it back and ask: \"That's Clay Simons on Wednesday, November 18 at 10:00 AM at our Dana Point clinic. Shall I book that?\" Then stop and wait. Only after the caller's clear yes, call create_appointment_v2 again with the same arguments plus confirmed=true. If they say no or change their mind, don't book."
+ },
+ "v2_create#2": {
+  "calls": {
+   "supabase": 10,
+   "tebra": 3
+  },
+  "ms": 3282,
+  "reply": "BOOKED: Evaluation with Clay Simons on Wednesday, November 18 at 10:00 AM at our Dana Point clinic for Test. Confirm these details to the caller. [ids (do not read aloud): appointment_id:appo-90003 tebra_id:90001 tebra_patient_id:5001 patient:existing]"
+ },
+ "v2_inbound_cancel#1": {
+  "calls": {
+   "supabase": 6,
+   "tebra": 1
+  },
+  "ms": 1102,
+  "reply": "CONFIRM FIRST: not cancelled yet. Ask: \"Just to confirm, you'd like to cancel your Friday, November 20 at 9:00 AM appointment with Clay Simons at our Dana Point clinic?\" Then stop and wait. Only after a clear yes, call cancel_appointment_v2 again with the same arguments plus confirmed=true. If they'd rather move it, use the reschedule steps instead."
+ },
+ "v2_inbound_cancel#2": {
+  "calls": {
+   "supabase": 6,
+   "tebra": 2
+  },
+  "ms": 2273,
+  "reply": "CANCELLED: their Friday, November 20 at 9:00 AM appointment with Clay Simons at our Dana Point clinic is cancelled. Tell them, and ask if they'd like to book a new time. [ids (do not read aloud): tebra_id:40001]"
+ },
+ "v2_inbound_lookup#1": {
+  "calls": {
+   "supabase": 8,
+   "tebra": 2
+  },
+  "ms": 2091,
+  "reply": "Found 2 upcoming appointments: (1) Monday, November 16 at 3:00 PM with Clay Simons at our Dana Point clinic (Evaluation) - LATE: starts within 12 hours, can't be moved or cancelled by phone; (2) Friday, November 20 at 9:00 AM with Clay Simons at our Dana Point clinic (Evaluation). Read the day, time, clinician and clinic (not the ids) and ask which one they mean. To reschedule: keep the same clinician unless they ask for someone else or anyone; call check_availability_v2 with that clinician_name, location and visit_type, then reschedule_appointment_v2 with the tebra_appointment_id. To cancel: cancel_appointment_v2 with the tebra_appointment_id. Visits marked LATE start within 12 hours: don't call check_availability_v2, reschedule_appointment_v2 or cancel_appointment_v2 for them; give the late-change message and offer to keep it or the front desk. If they asked to move or cancel it, the end-of-call summary must start \"LATE CHANGE: wants to move/cancel <day time>\", even if they keep it or other visits changed. [ids (do not read aloud): (1) tebra_appointment_id=40002 clinician_id=3114 clinician=Clay Simons location=Dana Point visit_type=evaluation date=2026-11-16 time=15:00 appointment_id=sb-late late=yes | (2) tebra_appointment_id=40001 clinician_id=3114 clinician=Clay Simons location=Dana Point visit_type=evaluation date=2026-11-20 time=09:00 appointment_id=sb-old]"
+ },
+ "v2_inbound_lookup_3_patients#1": {
+  "calls": {
+   "supabase": 8,
+   "tebra": 4
+  },
+  "ms": 3823,
+  "reply": "Found 2 upcoming appointments: (1) Monday, November 16 at 3:00 PM with Clay Simons at our Dana Point clinic (Evaluation) - LATE: starts within 12 hours, can't be moved or cancelled by phone; (2) Friday, November 20 at 9:00 AM with Clay Simons at our Dana Point clinic (Evaluation). Read the day, time, clinician and clinic (not the ids) and ask which one they mean. To reschedule: keep the same clinician unless they ask for someone else or anyone; call check_availability_v2 with that clinician_name, location and visit_type, then reschedule_appointment_v2 with the tebra_appointment_id. To cancel: cancel_appointment_v2 with the tebra_appointment_id. Visits marked LATE start within 12 hours: don't call check_availability_v2, reschedule_appointment_v2 or cancel_appointment_v2 for them; give the late-change message and offer to keep it or the front desk. If they asked to move or cancel it, the end-of-call summary must start \"LATE CHANGE: wants to move/cancel <day time>\", even if they keep it or other visits changed. [ids (do not read aloud): (1) tebra_appointment_id=40002 clinician_id=3114 clinician=Clay Simons location=Dana Point visit_type=evaluation date=2026-11-16 time=15:00 appointment_id=sb-late late=yes | (2) tebra_appointment_id=40001 clinician_id=3114 clinician=Clay Simons location=Dana Point visit_type=evaluation date=2026-11-20 time=09:00 appointment_id=sb-old]"
+ },
+ "v2_reschedule#1": {
+  "calls": {
+   "supabase": 9,
+   "tebra": 1
+  },
+  "ms": 1275,
+  "reply": "CONFIRM FIRST: not changed yet. Read it back and ask: \"I'll move your Friday, November 20 at 9:00 AM appointment with Clay Simons to Clay Simons on Wednesday, November 18 at 10:00 AM at our Dana Point clinic. Shall I make that change?\" Then stop and wait. Only after the caller's clear yes, call reschedule_appointment_v2 again with the same arguments plus confirmed=true. If they say no, keep their current appointment."
+ },
+ "v2_reschedule#2": {
+  "calls": {
+   "supabase": 11,
+   "tebra": 4
+  },
+  "ms": 4198,
+  "reply": "RESCHEDULED: Evaluation moved to Clay Simons on Wednesday, November 18 at 10:00 AM at our Dana Point clinic. Confirm the new day, time and clinician to the caller. [ids (do not read aloud): appointment_id:appo-90003 tebra_id:90001 old_tebra_id:40001]"
+ }
+}

@@ -10,4 +10,7 @@ Parent: `../CLAUDE.md`
 - `availability_engine.py` — pure multi-provider slot engine: `open_slots()`, `first_options()`, `slots_for_date()`, `first_open_dates()`, `nearest_slots()`.
 - `booking_v2_logic.py` — pure v2 helpers: `resolve_clinic()`, `normalize_gender()` (caller words only, never names), `match_clinician()` (fuzzy + sound-alike, e.g. "Danyel Simmons", nicknames, ambiguous → ask), `pick_spread()` (different clinician/time; same clinician 3h+ apart), phrasing + `ids_tag()`.
 - `parser.py` — `parse_soap_fault`, `coerce_vapi_tool_arguments`, `vapi_response_content` / `build_vapi_response` (collapses to one line — Vapi rejects multi-line results), `extract_vapi_caller_number_from_body`.
+- `log_safe.py` — PII-safe log values: `mask_phone` (`***1234`), `safe_args` (names → length, phones → last 4), `body_shape` (request body without values).
+- `keyed_lock.py` — `KeyedLocks().hold(key)`: one asyncio.Lock per key, removed when unused (in-process → 1 uvicorn worker).
+- `timing.py` — `StepTimer(rid, name).mark(step)` / `.done()` → one `timing total=…ms` log line per request.
 - `names.py` — `clean_person_name()` strips test labels/numbers for what agents SAY ("Kris Jorge Test 4" → "Kris"). Keep raw names for Tebra/Supabase.

@@ -13,6 +13,7 @@ from app.core.config import (
     TEBRA_PRACTICE_NAME,
     TEBRA_INBOUND_APPOINTMENTS_PRACTICE_NAME,
 )
+from app.core.http import get_client
 from app.core.logger import logger
 from app.utils.time_utils import (
     CLINIC_TZ,
@@ -23,6 +24,7 @@ from app.utils.time_utils import (
     parse_tebra_local_start_datetime,
     parse_time_to_24hr,
 )
+from app.utils.log_safe import mask_phone
 from app.utils.parser import parse_soap_fault
 
 
@@ -65,16 +67,10 @@ async def call_tebra_get_appointments(date: str, tebra_location_name: str) -> st
     </sch:GetAppointments>
   </soapenv:Body>
 </soapenv:Envelope>"""
-    headers = {
-        "Content-Type": "text/xml; charset=utf-8",
-        "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/GetAppointments",
-    }
     logger.info("[tebra] GetAppointments date=%s location=%s tz=%s", date, tebra_location_name, tz)
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        logger.info("[tebra] GetAppointments status=%s length=%s", r.status_code, len(r.text))
-        logger.info("[tebra] GetAppointments raw=%s", r.text)
-        return r.text
+    r = await _post_get_appointments_throttled(soap_body, "tebra", timeout=30.0)
+    logger.info("[tebra] GetAppointments status=%s length=%s", r.status_code, len(r.text))
+    return r.text
 
 
 _APPT_DATA_TAGS = (
@@ -195,17 +191,12 @@ async def call_tebra_get_appointments_by_patient(
     </sch:GetAppointments>
   </soapenv:Body>
 </soapenv:Envelope>"""
-    headers = {
-        "Content-Type": "text/xml; charset=utf-8",
-        "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/GetAppointments",
-    }
     logger.info(
-        "[%s] GetAppointments by patient name=%s range=%s..%s tz=%s",
-        rid, patient_full_name, start_date, end_date, tz,
+        "[%s] GetAppointments by patient name_len=%s range=%s..%s tz=%s",
+        rid, len(safe_name), start_date, end_date, tz,
     )
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
+    r = await _post_get_appointments_throttled(soap_body, rid, timeout=30.0)
+    xml = r.text
     logger.info("[%s] GetAppointments-by-patient status=%s len=%s", rid, r.status_code, len(xml))
 
     fault = parse_soap_fault(xml)
@@ -288,17 +279,12 @@ async def call_tebra_get_appointments_by_patient_id(
     </sch:GetAppointments>
   </soapenv:Body>
 </soapenv:Envelope>"""
-    headers = {
-        "Content-Type": "text/xml; charset=utf-8",
-        "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/GetAppointments",
-    }
     logger.info(
         "[%s] GetAppointments by patientId=%s practice=%s range=%s..%s tz=%s",
         rid, patient_id, pn, start_date, end_date, tz,
     )
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
+    r = await _post_get_appointments_throttled(soap_body, rid, timeout=30.0)
+    xml = r.text
     logger.info("[%s] GetAppointments-by-patient-id status=%s len=%s", rid, r.status_code, len(xml))
 
     fault = parse_soap_fault(xml)
@@ -358,11 +344,10 @@ async def get_patient_by_name(first_name: str, last_name: str, rid: str = "?") -
         "Content-Type": "text/xml; charset=utf-8",
         "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/GetPatients",
     }
-    logger.info("[%s] GetPatients firstName=%s lastName=%s", rid, first_name, last_name)
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
-    logger.info("[%s] GetPatients raw=%s", rid, xml)
+    logger.info("[%s] GetPatients (v1) name_len=%s/%s", rid, len(first_name or ""), len(last_name or ""))
+    r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
+    xml = r.text
+    logger.info("[%s] GetPatients status=%s len=%s", rid, r.status_code, len(xml))
     m = re.search(r'<ID>(\d+)</ID>', xml)
     if m:
         logger.info("[%s] GetPatients found patientId=%s", rid, m.group(1))
@@ -376,7 +361,7 @@ async def create_patient(first_name: str, last_name: str, phone: str, rid: str =
     digits      = re.sub(r'[^\d]', '', phone or '')
     tebra_phone = digits[-10:] if len(digits) > 10 else digits
     if tebra_phone != digits:
-        logger.info("[%s] CreatePatient phone stripped for Tebra: %s → %s", rid, phone, tebra_phone)
+        logger.info("[%s] CreatePatient phone stripped for Tebra to 10 digits (%s)", rid, mask_phone(tebra_phone))
 
     soap_body = f"""<?xml version="1.0" encoding="utf-8"?>
 <soapenv:Envelope
@@ -407,11 +392,10 @@ async def create_patient(first_name: str, last_name: str, phone: str, rid: str =
         "Content-Type": "text/xml; charset=utf-8",
         "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/CreatePatient",
     }
-    logger.info("[%s] CreatePatient firstName=%s lastName=%s phone=%s", rid, first_name, last_name, phone)
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
-    logger.info("[%s] CreatePatient raw=%s", rid, xml)
+    logger.info("[%s] CreatePatient (v1) phone=%s", rid, mask_phone(phone))
+    r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
+    xml = r.text
+    logger.info("[%s] CreatePatient status=%s len=%s", rid, r.status_code, len(xml))
 
     fault = parse_soap_fault(xml)
     if fault:
@@ -426,11 +410,10 @@ async def create_patient(first_name: str, last_name: str, phone: str, rid: str =
 
     m = re.search(r'<PatientID>(\d+)</PatientID>', xml)
     if m:
-        logger.info("[%s] ✓ PATIENT CREATED IN TEBRA | patientId=%s firstName=%s lastName=%s phone=%s",
-                    rid, m.group(1), first_name, last_name, phone)
+        logger.info("[%s] ✓ PATIENT CREATED IN TEBRA | patientId=%s phone=%s", rid, m.group(1), mask_phone(phone))
         return m.group(1)
 
-    logger.error("[%s] CreatePatient patientId not found in response — raw=%s", rid, xml[:500])
+    logger.error("[%s] CreatePatient patientId not found in response (len=%s)", rid, len(xml))
     return None
 
 
@@ -510,12 +493,10 @@ async def create_appointment_in_tebra(
     logger.info("[%s] CreateAppointment patientId=%s locationId=%s reasonId=%s providerId=%s minutes=%s start=%s end=%s",
                 rid, patient_id, location_id, appointment_reason_id, prov_id, duration_minutes, start_dt, end_dt)
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
+    r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
+    xml = r.text
 
     logger.info("[%s] CreateAppointment status=%s length=%s", rid, r.status_code, len(xml))
-    logger.info("[%s] CreateAppointment raw=%s", rid, xml)
 
     fault = parse_soap_fault(xml)
     if fault:
@@ -566,12 +547,10 @@ async def call_tebra_get_appointment(tebra_appt_id: str, rid: str = "?") -> dict
         "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/GetAppointment",
     }
     logger.info("[%s] GetAppointment tebra_appt_id=%s", rid, tebra_appt_id)
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
+    r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
+    xml = r.text
 
     logger.info("[%s] GetAppointment status=%s length=%s", rid, r.status_code, len(xml))
-    logger.info("[%s] GetAppointment raw=%s", rid, xml)
 
     fault = parse_soap_fault(xml)
     if fault:
@@ -611,7 +590,8 @@ async def call_tebra_get_appointment(tebra_appt_id: str, rid: str = "?") -> dict
     resource_ids = re.findall(r'<a:long>(\d+)</a:long>', xml)
     data["ResourceIds"] = resource_ids if resource_ids else [data["ResourceId"]]
 
-    logger.info("[%s] GetAppointment parsed data=%s", rid, data)
+    logger.info("[%s] GetAppointment parsed patientId=%s location=%s status=%s start=%s",
+                rid, data["PatientId"], data["ServiceLocationId"], data["AppointmentStatus"], data["StartTime"])
     return data
 
 
@@ -644,12 +624,10 @@ async def call_tebra_delete_appointment(tebra_appt_id: str, rid: str = "?") -> d
     }
 
     logger.info("[%s] DeleteAppointment apptId=%s", rid, tebra_appt_id)
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
+    r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
+    xml = r.text
 
     logger.info("[%s] DeleteAppointment status=%s length=%s", rid, r.status_code, len(xml))
-    logger.info("[%s] DeleteAppointment raw=%s", rid, xml)
 
     fault = parse_soap_fault(xml)
     if fault:
@@ -724,12 +702,10 @@ async def call_tebra_update_appointment(appt_data: dict, rid: str = "?") -> dict
                 rid, appt_data["AppointmentId"], appt_data["AppointmentStatus"],
                 appt_data["StartTime"], appt_data["EndTime"])
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-        xml = r.text
+    r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
+    xml = r.text
 
     logger.info("[%s] UpdateAppointment status=%s length=%s", rid, r.status_code, len(xml))
-    logger.info("[%s] UpdateAppointment raw=%s", rid, xml)
 
     fault = parse_soap_fault(xml)
     if fault:
@@ -757,28 +733,41 @@ _PRACTICE_APPT_FIELDS = (   # alphabetical — Tebra/WCF ignores out-of-order el
 
 # GetAppointments limit is 1 call/second per account. One lock per process; a 429 is retried once.
 _GET_APPTS_LOCK = asyncio.Lock()
-_GET_APPTS_LAST = 0.0
+_GET_APPTS_LAST = 0.0        # monotonic START time of the last reserved GetAppointments call
 _GET_APPTS_MIN_GAP = 1.1
+_GET_APPTS_429_WAIT = 3.0
 
 
-async def _post_get_appointments_throttled(soap_body: str, rid: str) -> httpx.Response:
+async def _reserve_get_appointments_start(not_before: float = 0.0) -> float:
+    """Reserve the next GetAppointments start time: max(now, not_before, last start + 1.1 s).
+    The lock is held only for this bookkeeping, never during the HTTP call (a slow Tebra answer must not
+    push back the next caller's start)."""
     global _GET_APPTS_LAST
+    async with _GET_APPTS_LOCK:
+        start = max(time.monotonic(), not_before, _GET_APPTS_LAST + _GET_APPTS_MIN_GAP)
+        _GET_APPTS_LAST = start
+    return start
+
+
+async def _post_get_appointments_throttled(soap_body: str, rid: str, timeout: float = 60.0) -> httpx.Response:
+    """EVERY GetAppointments call goes through here (bug 4): call STARTS are >= 1.1 s apart per process.
+    Only the HTTP status 429 is retried here (once, >= 3 s later, on a newly reserved start);
+    faults / IsError are left to the caller."""
     headers = {
         "Content-Type": "text/xml; charset=utf-8",
         "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/GetAppointments",
     }
-    async with _GET_APPTS_LOCK:
-        for attempt in (1, 2):
-            wait = _GET_APPTS_MIN_GAP - (time.monotonic() - _GET_APPTS_LAST)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
-            _GET_APPTS_LAST = time.monotonic()
-            if r.status_code != 429 or attempt == 2:
-                return r
-            logger.warning("[%s] GetAppointments 429 — retrying in 3s", rid)
-            await asyncio.sleep(3)
+    not_before = 0.0
+    for attempt in (1, 2):
+        start = await _reserve_get_appointments_start(not_before)
+        wait = start - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=timeout)
+        if r.status_code != 429 or attempt == 2:
+            return r
+        logger.warning("[%s] GetAppointments 429 — retrying in 3s", rid)
+        not_before = time.monotonic() + _GET_APPTS_429_WAIT
     return r
 
 
@@ -944,8 +933,7 @@ async def find_patients_by_name(first_name: str, last_name: str, rid: str = "?")
             if wait > 0:
                 await asyncio.sleep(wait)
             try:
-                async with httpx.AsyncClient(timeout=30.0) as client:
-                    r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
+                r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
                 xml = r.text
             except Exception as e:
                 xml, err = "", f"Tebra request failed: {e}"
@@ -1021,8 +1009,7 @@ async def create_patient_v2(first_name: str, last_name: str, phone: str, gender:
         "SOAPAction": "http://www.kareo.com/api/schemas/KareoServices/CreatePatient",
     }
     try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            r = await client.post(TEBRA_URL, content=soap_body, headers=headers)
+        r = await get_client("tebra").post(TEBRA_URL, content=soap_body, headers=headers, timeout=30.0)
         xml = r.text
     except Exception as e:
         logger.error("[%s] CreatePatient(v2) exception=%s", rid, e)

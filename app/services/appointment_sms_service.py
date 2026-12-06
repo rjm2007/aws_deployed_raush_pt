@@ -1,12 +1,12 @@
 import re
 
-import httpx
 from datetime import datetime, date as date_cls, timedelta, timezone
 from typing import Optional
-from urllib.parse import quote
 
-from app.core.config import SUPABASE_URL, SUPABASE_HEADERS, TEST_PHONE_PREFIXES
-from app.core.logger import logger
+from app.core.config import TEST_PHONE_PREFIXES
+from app.core.logger import logger, scrub
+from app.db import appointments as db_appointments
+from app.db import notifications as db_notifications
 from app.services.supabase_service import supabase_insert_notification_log
 from app.services.twilio_service import twilio_send_sms
 
@@ -86,21 +86,7 @@ def build_appointment_sms(notification_type: str, appt: dict) -> str:
 # ─── notification_log helpers ────────────────────────────────────────────────
 
 async def _already_sent(appointment_id: str, notification_type: str) -> bool:
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/notification_log"
-                f"?appointment_id=eq.{appointment_id}"
-                f"&notification_type=eq.{notification_type}"
-                f"&channel=eq.sms"
-                f"&status=eq.sent"
-                f"&select=id&limit=1",
-                headers=SUPABASE_HEADERS,
-            )
-            return r.status_code == 200 and bool(r.json() or [])
-    except Exception as e:
-        logger.error("[sms] dedupe check failed appt_id=%s type=%s err=%s", appointment_id, notification_type, e)
-        return False
+    return await db_notifications.sent_exists(appointment_id, notification_type)
 
 
 async def _fetch_appointment(appointment_id: str) -> dict | None:
@@ -109,52 +95,22 @@ async def _fetch_appointment(appointment_id: str) -> dict | None:
 
 
 async def _fetch_appointments(ids: list[str]) -> dict[str, dict]:
-    ids = [i for i in dict.fromkeys(ids) if i]
-    if not ids:
-        return {}
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/appointments?id=in.({','.join(ids)})&select={_APPT_SELECT}",
-                headers=SUPABASE_HEADERS,
-            )
-            if r.status_code == 200:
-                return {row["id"]: row for row in (r.json() or [])}
-            logger.error("[sms] fetch appointments status=%s body=%s", r.status_code, (r.text or "")[:200])
-    except Exception as e:
-        logger.error("[sms] fetch appointments failed ids=%s err=%s", ids, e)
-    return {}
+    return await db_appointments.fetch_by_ids(ids, db_appointments.COLS_SMS)
 
 
 async def _patch_log(row_id: str, data: dict, only_status: str | None = None) -> list[dict]:
     """PATCH one notification_log row; with only_status the update only applies if the row still has it."""
-    q = f"id=eq.{row_id}" + (f"&status=eq.{only_status}" if only_status else "")
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.patch(f"{SUPABASE_URL}/rest/v1/notification_log?{q}", headers=SUPABASE_HEADERS, json=data)
-            if r.status_code in (200, 204):
-                return r.json() if r.status_code == 200 and r.content else []
-            logger.error("[sms] notification_log patch failed status=%s body=%s", r.status_code, (r.text or "")[:200])
-    except Exception as e:
-        logger.error("[sms] notification_log patch exception row=%s err=%s", row_id, e)
-    return []
+    return await db_notifications.patch(row_id, data, only_status)
 
 
 async def _claim_pending(call_id: str) -> list[dict]:
     """Atomically move this call's pending rows to 'processing' (so webhook + scheduler never both send)."""
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.patch(
-                f"{SUPABASE_URL}/rest/v1/notification_log?vapi_call_id=eq.{quote(call_id, safe='')}"
-                f"&status=eq.pending&channel=eq.sms",
-                headers=SUPABASE_HEADERS, json={"status": "processing"},
-            )
-            if r.status_code == 200:
-                return sorted(r.json() or [], key=lambda x: x.get("created_at") or "")
-            logger.error("[sms] claim pending failed call=%s status=%s body=%s", call_id, r.status_code, (r.text or "")[:200])
-    except Exception as e:
-        logger.error("[sms] claim pending exception call=%s err=%s", call_id, e)
-    return []
+    return await db_notifications.claim_pending_for_call(call_id)
+
+
+async def _queued_exists(call_id: str, appointment_id: str, notification_type: str) -> bool:
+    """Vapi retries tool calls: one pending row per call + appointment + type."""
+    return await db_notifications.queued_exists(call_id, appointment_id, notification_type)
 
 
 # ─── send now ────────────────────────────────────────────────────────────────
@@ -215,14 +171,14 @@ async def send_appointment_sms_if_needed(
             "error": err,
             "ended_reason": ended_reason,
         },
-        "sent_at": datetime.utcnow().isoformat() if ok else None,
+        "sent_at": datetime.now(timezone.utc).isoformat() if ok else None,
     }
     if log_row_id:
         await _patch_log(log_row_id, {k: v for k, v in row.items() if k not in ("lead_id", "vapi_call_id") or v})
     else:
         await supabase_insert_notification_log(row)
 
-    logger.info("[%s] sms sent attempt type=%s appt_id=%s ok=%s err=%s", rid, notification_type, appointment_id, ok, err)
+    logger.info("[%s] sms sent attempt type=%s appt_id=%s ok=%s err=%s", rid, notification_type, appointment_id, ok, scrub(err))
     return ok
 
 
@@ -249,19 +205,9 @@ async def notify_appointment_sms(
     if not vapi_call_id:
         return await send_appointment_sms_if_needed(rid=rid, appointment_id=appointment_id,
                                                     notification_type=notification_type, appt=appt, lead_id=lead_id)
-    try:   # Vapi retries tool calls: one pending row per call + appointment + type
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/notification_log?vapi_call_id=eq.{quote(vapi_call_id, safe='')}"
-                f"&appointment_id=eq.{appointment_id}&notification_type=eq.{notification_type}&channel=eq.sms"
-                f"&select=id&limit=1",
-                headers=SUPABASE_HEADERS,
-            )
-            if r.status_code == 200 and (r.json() or []):
-                logger.info("[%s] sms already queued type=%s appt_id=%s call=%s", rid, notification_type, appointment_id, vapi_call_id)
-                return True
-    except Exception as e:
-        logger.error("[%s] sms queue check failed: %s", rid, e)
+    if await _queued_exists(vapi_call_id, appointment_id, notification_type):
+        logger.info("[%s] sms already queued type=%s appt_id=%s call=%s", rid, notification_type, appointment_id, vapi_call_id)
+        return True
     row = await supabase_insert_notification_log({
         "lead_id": lead_id,
         "appointment_id": appointment_id,
@@ -390,19 +336,8 @@ async def flush_pending_for_call(call_id: str, rid: str, ended_reason: Optional[
 async def flush_stale_pending(rid: str, max_age_minutes: int = PENDING_MAX_AGE_MINUTES) -> int:
     """Safety net (scheduler): flush calls whose newest pending row is older than max_age_minutes
     (the end-of-call webhook never came). Returns the number of calls flushed."""
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/notification_log?status=eq.pending&channel=eq.sms"
-                f"&select=vapi_call_id,created_at&order=created_at.asc&limit=500",
-                headers=SUPABASE_HEADERS,
-            )
-            if r.status_code != 200:
-                logger.error("[%s] stale pending fetch status=%s", rid, r.status_code)
-                return 0
-            rows = r.json() or []
-    except Exception as e:
-        logger.error("[%s] stale pending fetch failed: %s", rid, e)
+    rows = await db_notifications.fetch_pending_sms(limit=500)
+    if rows is None:
         return 0
     newest: dict[str, str] = {}
     for row in rows:

@@ -29,6 +29,12 @@ All routes are `POST /api/v1/...` unless noted. Each one is also a Vapi tool use
 v2 inbound notes: `/v2/check-availability` and `/v2/create-appointment` work without `lead_id`. With no lead and a non-outbound call, create takes the phone from Vapi caller ID (confirm gate + idempotency keyed by that phone, no lead updates) and check-availability points hand-offs at `update_inbound_status` (manual_follow_up) instead of `update_lead` / transfer. With a lead the replies are unchanged.
 
 ## Patterns to keep
+- **One uvicorn worker only.** Booking/appointment locks (`app/utils/keyed_lock.py`), pending confirms, `_RESCHEDULED` / `_CANCELLED` and the Tebra throttle live in process memory.
+- Data access goes through `app/db` (no Supabase URLs / httpx in api files). Outside HTTP uses the shared clients in `app/core/http.py`.
+- Independent reads/writes run together with `asyncio.gather` (lead ‖ reference data, old visit row ‖ GetAppointment, post-booking writes). Never parallelize the order-critical steps: confirm gate → LIVE check → create; reschedule = create new BEFORE delete old.
+- Hot endpoints log one `timing total=…ms step=…` line per request (`app/utils/timing.py`).
+- Logs: no full request bodies, patient names or full phones — use `app/utils/log_safe.py` (`body_shape`, `safe_args`, `mask_phone`).
+- `tests/test_hot_path_calls.py` snapshots every live-call reply + calls per host; replies must stay byte-identical (`tests/snapshots/hot_path_baseline.json`).
 - Parse both formats: `if "message" in body and "toolCalls" in body["message"]` → Vapi; else direct JSON. Use `coerce_vapi_tool_arguments` when arguments may be a string.
 - Return with `build_vapi_response(tool_call_id, message)` — one line of plain English the agent can read aloud.
 - Inbound calls have no `lead_id`; phone comes from Vapi caller ID (`extract_vapi_caller_number_from_body`), not the tool argument.

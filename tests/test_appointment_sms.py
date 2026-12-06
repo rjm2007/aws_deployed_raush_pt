@@ -130,34 +130,15 @@ def fake_io(monkeypatch):
         st["patched"].append((row_id, data.get("status")))
         return [{"id": row_id}]
 
-    class _Resp:
-        status_code = 200
-
-        def __init__(self, rows):
-            self._rows = rows
-
-        def json(self):
-            return self._rows
-
-    class _Client:
-        def __init__(self, *a, **k):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *a):
-            return False
-
-        async def get(self, url, headers=None):
-            return _Resp(st["existing"])
+    async def queued(call_id, appointment_id, notification_type):
+        return bool(st["existing"])
 
     monkeypatch.setattr(sms, "supabase_insert_notification_log", insert)
     monkeypatch.setattr(sms, "send_appointment_sms_if_needed", send)
     monkeypatch.setattr(sms, "_claim_pending", claim)
     monkeypatch.setattr(sms, "_fetch_appointments", fetch)
     monkeypatch.setattr(sms, "_patch_log", patch)
-    monkeypatch.setattr(sms.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(sms, "_queued_exists", queued)
     return st
 
 

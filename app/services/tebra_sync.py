@@ -12,6 +12,7 @@ Tebra -> Supabase calendar sync (multi-provider availability reads the Supabase 
 Run by scheduler_tebra_sync.py: days 0-14 every 10 min, days 15-60 every 60 min.
 """
 
+import asyncio
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -23,6 +24,9 @@ from app.utils.time_utils import CLINIC_TZ, now_la
 
 SYNC_CHUNK_DAYS = 7
 KEEP_AI_BOOKING_MINUTES = 15
+# A failed chunk (ok=False: IsError / fault / 429 after tebra_service's own retry) is treated like a 429:
+# wait this long, retry the chunk once, and wait again before the next chunk if it still fails.
+FAIL_BACKOFF_SECONDS = 3.0
 
 
 def _la_midnight_utc(d) -> datetime:
@@ -93,9 +97,15 @@ async def sync_window(day_from: int, day_to: int, rid: str = "sync") -> dict:
         c1 = min(c0 + timedelta(days=SYNC_CHUNK_DAYS - 1), d_last)
         ws, we = _la_midnight_utc(c0), _la_midnight_utc(c1 + timedelta(days=1))
         # Tebra filters by UTC day here: ask for every UTC date the LA window touches, then trim.
-        res = await call_tebra_get_practice_appointments(
-            ws.date().isoformat(), (we - timedelta(seconds=1)).date().isoformat(), rid=rid)
+        d_from, d_to = ws.date().isoformat(), (we - timedelta(seconds=1)).date().isoformat()
+        res = await call_tebra_get_practice_appointments(d_from, d_to, rid=rid)
         if not res["ok"]:
+            logger.warning("[%s] tebra_sync chunk %s..%s not ok (%s) — backing off %ss, retrying once",
+                           rid, c0, c1, res.get("error_message"), FAIL_BACKOFF_SECONDS)
+            await asyncio.sleep(FAIL_BACKOFF_SECONDS)
+            res = await call_tebra_get_practice_appointments(d_from, d_to, rid=rid)
+        if not res["ok"]:
+            await asyncio.sleep(FAIL_BACKOFF_SECONDS)   # still failing: slow down before the next chunk
             chunks_failed += 1
             errors.append(f"{c0}..{c1}: {res['error_message']}")
             logger.error("[%s] tebra_sync chunk %s..%s FAILED (window kept): %s", rid, c0, c1, res["error_message"])

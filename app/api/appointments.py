@@ -1,7 +1,6 @@
 import re
 import asyncio
-import httpx
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Request
@@ -19,14 +18,13 @@ from app.models.requests import (
 from app.core.config import (
     resolve_location,
     resolve_appointment_reason_id,
-    SUPABASE_URL,
-    SUPABASE_HEADERS,
     SUPABASE_PRACTICE_ID,
     LOCATION_MAP,
     TEBRA_VALID_NAMES,
     TEBRA_INBOUND_APPOINTMENTS_WINDOW_DAYS,
 )
 from app.core.logger import logger
+from app.db import appointments as db_appointments
 from app.services.tebra_service import (
     call_tebra_get_appointments,
     call_tebra_get_appointments_by_patient_id,
@@ -54,9 +52,15 @@ from app.utils.time_utils import (
     is_valid_clinic_slot,
     format_location_hours,
 )
+from app.utils.log_safe import body_shape, mask_phone
 from app.utils.parser import build_vapi_response, coerce_vapi_tool_arguments, extract_vapi_caller_number_from_body
 
 router = APIRouter(tags=["Appointments"])
+
+
+def _utc_now_iso() -> str:
+    """Timezone-aware UTC timestamp for DB columns (bug 11: no naive utcnow())."""
+    return datetime.now(timezone.utc).isoformat()
 
 def _sanitize_supabase_lead_id(raw) -> str | None:
     """
@@ -145,29 +149,12 @@ def _sort_inbound_appointments(appts: list[dict]) -> list[dict]:
     return sorted(appts, key=key)
 
 
-async def _supabase_appointment_id_for_tebra(tebra_id: str, rid: str) -> str | None:
-    if not tebra_id:
-        return None
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            r = await client.get(
-                f"{SUPABASE_URL}/rest/v1/appointments?tebra_appointment_id=eq.{tebra_id}"
-                "&select=id&limit=1",
-                headers=SUPABASE_HEADERS,
-            )
-            if r.status_code == 200 and (r.json() or []):
-                return (r.json() or [None])[0].get("id")
-    except Exception as e:
-        logger.warning("[%s] tebra→supabase id lookup error: %s", rid, e)
-    return None
-
-
 async def _attach_supabase_ids(appts: list[dict], rid: str) -> None:
+    """Our appointments row id for every Tebra row — ONE query for the whole list (was one per row)."""
+    tids = [str(a["tebra_appointment_id"]) for a in appts if a.get("tebra_appointment_id")]
+    ids = await db_appointments.fetch_ids_for_tebra(tids)
     for a in appts:
-        tid = a.get("tebra_appointment_id")
-        if not tid:
-            continue
-        sb = await _supabase_appointment_id_for_tebra(str(tid), rid)
+        sb = ids.get(str(a.get("tebra_appointment_id") or ""))
         if sb:
             a["supabase_appointment_id"] = sb
 
@@ -284,7 +271,7 @@ async def create_appointment(request: Request):
         rid  = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== create-appointment START ========", rid)
-        logger.info("[%s] create-appointment body=%s", rid, body)
+        logger.info("[%s] create-appointment body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:
@@ -389,8 +376,8 @@ async def create_appointment(request: Request):
         reason_id = resolve_appointment_reason_id(service)
         logger.info("[%s] ── INPUT SUMMARY ──────────────────────────────────────", rid)
         logger.info("[%s]   tool_call_id : %s", rid, tool_call_id)
-        logger.info("[%s]   name         : %s  (first=%s last=%s)", rid, name, first_name, last_name)
-        logger.info("[%s]   phone        : %s", rid, phone)
+        logger.info("[%s]   name_len     : %s", rid, len(name or ""))
+        logger.info("[%s]   phone        : %s", rid, mask_phone(phone))
         logger.info("[%s]   date         : %s", rid, date)
         logger.info("[%s]   time         : %s", rid, time_str)
         logger.info("[%s]   service      : %s → reasonId=%s", rid, service, reason_id)
@@ -409,7 +396,7 @@ async def create_appointment(request: Request):
             logger.info("[%s] STEP 1 RESULT → Patient EXISTS in Tebra | patientId=%s", rid, patient_id)
         else:
             logger.info("[%s] STEP 1 RESULT → Patient NOT FOUND — will create new", rid)
-            logger.info("[%s] STEP 1b → CreatePatient (name=%s %s phone=%s)", rid, first_name, last_name, phone)
+            logger.info("[%s] STEP 1b → CreatePatient (phone=%s)", rid, mask_phone(phone))
             patient_id = await create_patient(first_name, last_name, phone, rid)
             if not patient_id:
                 logger.error("[%s] STEP 1b RESULT → CreatePatient FAILED — returning error to VAPI", rid)
@@ -430,22 +417,37 @@ async def create_appointment(request: Request):
                 #    for an existing scheduled appointment for this lead at the exact same slot.
                 if lead_id:
                     try:
-                        async with httpx.AsyncClient(timeout=8.0) as _client:
-                            _r = await _client.get(
-                                f"{SUPABASE_URL}/rest/v1/appointments"
-                                f"?lead_id=eq.{lead_id}"
-                                f"&appointment_date=eq.{date}"
-                                f"&appointment_time=eq.{time_normalized}"
-                                f"&status=eq.scheduled"
-                                f"&select=id,tebra_appointment_id",
-                                headers=SUPABASE_HEADERS,
+                        existing = await db_appointments.find_v1_booking_by_lead(lead_id, date, time_normalized)
+                        if existing:
+                            existing_sb_id = existing["id"]
+                            existing_tebra = existing["tebra_appointment_id"]
+                            logger.info(
+                                "[%s] STEP 1c IDEMPOTENT: slot conflict but lead already has "
+                                "scheduled appt sb=%s tebra=%s — returning success",
+                                rid, existing_sb_id, existing_tebra,
                             )
-                            if _r.status_code == 200 and _r.json():
-                                existing       = _r.json()[0]
-                                existing_sb_id = existing["id"]
-                                existing_tebra = existing["tebra_appointment_id"]
+                            return build_vapi_response(
+                                tool_call_id,
+                                f"Appointment booked successfully! "
+                                f"{name} is scheduled for {service} at {location} "
+                                f"on {date} at {format_12hr(parsed_time[0], parsed_time[1])}. "
+                                f"appointment_id:{existing_sb_id} tebra_id:{existing_tebra}",
+                            )
+                    except Exception as _e:
+                        logger.error("[%s] STEP 1c idempotency check error: %s", rid, _e)
+
+                # ── Inbound idempotency (no lead_id): phone + exact slot (+ location) ──
+                if not lead_id and phone:
+                    try:
+                        phone_digits = _normalize_phone_digits(phone)
+                        if phone_digits:
+                            existing = await db_appointments.find_v1_booking_by_phone(
+                                phone_digits, date, time_normalized, location)
+                            if existing:
+                                existing_sb_id = existing.get("id")
+                                existing_tebra = existing.get("tebra_appointment_id")
                                 logger.info(
-                                    "[%s] STEP 1c IDEMPOTENT: slot conflict but lead already has "
+                                    "[%s] STEP 1c IDEMPOTENT(inbound): slot conflict but phone already has "
                                     "scheduled appt sb=%s tebra=%s — returning success",
                                     rid, existing_sb_id, existing_tebra,
                                 )
@@ -456,41 +458,6 @@ async def create_appointment(request: Request):
                                     f"on {date} at {format_12hr(parsed_time[0], parsed_time[1])}. "
                                     f"appointment_id:{existing_sb_id} tebra_id:{existing_tebra}",
                                 )
-                    except Exception as _e:
-                        logger.error("[%s] STEP 1c idempotency check error: %s", rid, _e)
-
-                # ── Inbound idempotency (no lead_id): phone + exact slot (+ location) ──
-                if not lead_id and phone:
-                    try:
-                        phone_digits = _normalize_phone_digits(phone)
-                        if phone_digits:
-                            async with httpx.AsyncClient(timeout=8.0) as _client:
-                                _r2 = await _client.get(
-                                    f"{SUPABASE_URL}/rest/v1/appointments"
-                                    f"?patient_phone=eq.{phone_digits}"
-                                    f"&appointment_date=eq.{date}"
-                                    f"&appointment_time=eq.{time_normalized}"
-                                    f"&status=eq.scheduled"
-                                    f"&location=eq.{location}"
-                                    f"&select=id,tebra_appointment_id,patient_name",
-                                    headers=SUPABASE_HEADERS,
-                                )
-                                if _r2.status_code == 200 and _r2.json():
-                                    existing = _r2.json()[0]
-                                    existing_sb_id = existing.get("id")
-                                    existing_tebra = existing.get("tebra_appointment_id")
-                                    logger.info(
-                                        "[%s] STEP 1c IDEMPOTENT(inbound): slot conflict but phone already has "
-                                        "scheduled appt sb=%s tebra=%s — returning success",
-                                        rid, existing_sb_id, existing_tebra,
-                                    )
-                                    return build_vapi_response(
-                                        tool_call_id,
-                                        f"Appointment booked successfully! "
-                                        f"{name} is scheduled for {service} at {location} "
-                                        f"on {date} at {format_12hr(parsed_time[0], parsed_time[1])}. "
-                                        f"appointment_id:{existing_sb_id} tebra_id:{existing_tebra}",
-                                    )
                     except Exception as _e2:
                         logger.error("[%s] STEP 1c inbound idempotency check error: %s", rid, _e2)
 
@@ -545,8 +512,17 @@ async def create_appointment(request: Request):
             if lead_id:
                 appt_data["lead_id"] = lead_id
 
-            logger.info("[%s] STEP 3 → Supabase INSERT appointments | data=%s", rid, appt_data)
-            supabase_appt = await supabase_insert_appointment(appt_data)
+            logger.info("[%s] STEP 3 → Supabase INSERT appointments | keys=%s", rid, sorted(appt_data))
+
+            async def _lead_patient_id() -> None:   # Step 4 (independent of the insert -> runs with it)
+                if lead_id:
+                    await supabase_update_lead(lead_id, {
+                        "tebra_patient_id": patient_id,
+                        "updated_at":       _utc_now_iso(),
+                    })
+                    logger.info("[%s] lead updated tebra_patient_id=%s", rid, patient_id)
+
+            supabase_appt, _ = await asyncio.gather(supabase_insert_appointment(appt_data), _lead_patient_id())
 
             if supabase_appt:
                 logger.info("[%s] STEP 3 RESULT → Supabase INSERT SUCCESS | supabase_id=%s",
@@ -555,13 +531,7 @@ async def create_appointment(request: Request):
                 logger.error("[%s] STEP 3 RESULT → Supabase INSERT FAILED (Tebra booking was OK — apptId=%s)",
                              rid, tebra_appt_id)
 
-            # ── Step 4: Update lead with tebra_patient_id ──
-            if lead_id:
-                await supabase_update_lead(lead_id, {
-                    "tebra_patient_id": patient_id,
-                    "updated_at":       datetime.utcnow().isoformat(),
-                })
-                logger.info("[%s] lead updated tebra_patient_id=%s", rid, patient_id)
+            # ── Step 4 (lead tebra_patient_id) ran together with the insert above ──
 
             supabase_appt_id = supabase_appt.get("id") if supabase_appt else None
             logger.info("[%s] RESPONSE → supabase_appt_id=%s tebra_appt_id=%s",
@@ -628,7 +598,7 @@ async def update_appointment_status(request: Request):
         rid  = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== update-appointment-status START ========", rid)
-        logger.info("[%s] update-appointment-status body=%s", rid, body)
+        logger.info("[%s] update-appointment-status body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:
@@ -693,7 +663,7 @@ async def update_appointment_status(request: Request):
                 }
                 await supabase_update_appointment(appointment_id, {
                     "status":     sb_map.get(new_status, new_status.lower()),
-                    "updated_at": datetime.utcnow().isoformat(),
+                    "updated_at": _utc_now_iso(),
                 })
                 logger.info("[%s] Supabase appointment also updated appt_id=%s", rid, appointment_id)
         else:
@@ -729,7 +699,7 @@ async def reschedule_appointment(request: Request):
         rid  = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== reschedule-appointment START ========", rid)
-        logger.info("[%s] reschedule-appointment body=%s", rid, body)
+        logger.info("[%s] reschedule-appointment body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:
@@ -792,29 +762,20 @@ async def reschedule_appointment(request: Request):
         # ── Idempotency guard (Supabase-first, only when we have old appointment_id) ──
         if appointment_id:
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    r = await client.get(
-                        f"{SUPABASE_URL}/rest/v1/appointments"
-                        f"?rescheduled_from_id=eq.{appointment_id}"
-                        f"&appointment_date=eq.{new_date}"
-                        f"&appointment_time=eq.{time_normalized}"
-                        f"&select=id,tebra_appointment_id",
-                        headers=SUPABASE_HEADERS,
+                existing = await db_appointments.find_reschedule_child_at(appointment_id, new_date, time_normalized)
+                if existing:
+                    existing_sb_id = existing.get("id")
+                    existing_tebra = existing.get("tebra_appointment_id")
+                    logger.info(
+                        "[%s] reschedule IDEMPOTENT hit old_appt_id=%s new_appt_id=%s new_tebra_id=%s",
+                        rid, appointment_id, existing_sb_id, existing_tebra
                     )
-                    if r.status_code == 200 and r.json():
-                        existing = r.json()[0]
-                        existing_sb_id = existing.get("id")
-                        existing_tebra = existing.get("tebra_appointment_id")
-                        logger.info(
-                            "[%s] reschedule IDEMPOTENT hit old_appt_id=%s new_appt_id=%s new_tebra_id=%s",
-                            rid, appointment_id, existing_sb_id, existing_tebra
-                        )
-                        msg = (
-                            f"Appointment already rescheduled! "
-                            f"New appointment on {new_date} at {format_12hr(parsed_time[0], parsed_time[1])}. "
-                            f"appointment_id:{existing_sb_id} tebra_id:{existing_tebra}"
-                        )
-                        return build_vapi_response(tool_call_id, msg)
+                    msg = (
+                        f"Appointment already rescheduled! "
+                        f"New appointment on {new_date} at {format_12hr(parsed_time[0], parsed_time[1])}. "
+                        f"appointment_id:{existing_sb_id} tebra_id:{existing_tebra}"
+                    )
+                    return build_vapi_response(tool_call_id, msg)
             except Exception as e:
                 logger.error("[%s] reschedule idempotency check error: %s", rid, e)
 
@@ -899,21 +860,15 @@ async def reschedule_appointment(request: Request):
         if appointment_id:
             await supabase_update_appointment(appointment_id, {
                 "status":     "rescheduled",
-                "updated_at": datetime.utcnow().isoformat(),
+                "updated_at": _utc_now_iso(),
             })
 
         # ── Step 5: Insert new appointment into Supabase ──
         old_sb_appt = None
         if appointment_id:
             try:
-                async with httpx.AsyncClient(timeout=10.0) as client:
-                    r = await client.get(
-                        f"{SUPABASE_URL}/rest/v1/appointments?id=eq.{appointment_id}"
-                        f"&select=patient_name,patient_phone,service,location,lead_id",
-                        headers=SUPABASE_HEADERS,
-                    )
-                    if r.status_code == 200 and r.json():
-                        old_sb_appt = r.json()[0]
+                old_sb_appt = await db_appointments.fetch_by_id(
+                    appointment_id, "patient_name,patient_phone,service,location,lead_id")
             except Exception as e:
                 logger.error("[%s] Failed to fetch old Supabase appointment: %s", rid, e)
 
@@ -1023,7 +978,7 @@ async def confirm_appointment(request: Request):
         rid  = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== confirm-appointment START ========", rid)
-        logger.info("[%s] confirm-appointment body=%s", rid, body)
+        logger.info("[%s] confirm-appointment body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:
@@ -1054,12 +1009,12 @@ async def confirm_appointment(request: Request):
         appt_payload: dict = {
             outcome_col:  outcome,
             "status":     outcome,
-            "updated_at": datetime.utcnow().isoformat(),
+            "updated_at": _utc_now_iso(),
         }
         if notes:
             appt_payload["reminder_notes"] = notes
         if outcome == "cancelled":
-            appt_payload["cancelled_at"] = datetime.utcnow().isoformat()
+            appt_payload["cancelled_at"] = _utc_now_iso()
 
         # ── Helper: Tebra update ──
         # For 'cancelled' → DeleteAppointment (frees the slot in GetAppointments, mirrors reschedule/cancel).
@@ -1106,7 +1061,7 @@ async def confirm_appointment(request: Request):
 
         # ── Optionally update lead ──
         if lead_id and sb_ok:
-            lead_payload: dict = {"updated_at": datetime.utcnow().isoformat()}
+            lead_payload: dict = {"updated_at": _utc_now_iso()}
             if outcome == "cancelled":
                 lead_payload["lead_outcome"] = "not_interested"
                 lead_payload["queue_status"] = "not_interested"
@@ -1171,7 +1126,7 @@ async def cancel_appointment(request: Request):
         rid  = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== cancel-appointment START ========", rid)
-        logger.info("[%s] cancel-appointment body=%s", rid, body)
+        logger.info("[%s] cancel-appointment body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:
@@ -1191,7 +1146,7 @@ async def cancel_appointment(request: Request):
         if not appointment_id:
             return build_vapi_response(tool_call_id, "Missing appointment_id.")
 
-        now_iso = datetime.utcnow().isoformat()
+        now_iso = _utc_now_iso()
 
         # ── Supabase appointment payload ──
         appt_payload: dict = {
@@ -1293,7 +1248,7 @@ async def inbound_lookup_appointments(request: Request):
         rid = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== inbound-lookup-appointments START ========", rid)
-        logger.info("[%s] inbound-lookup-appointments body=%s", rid, body)
+        logger.info("[%s] inbound-lookup-appointments body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:
@@ -1340,7 +1295,7 @@ async def inbound_lookup_appointments(request: Request):
 
         start_d, end_d = _inbound_lookup_date_range_la()
         now_la = datetime.now(ZoneInfo("America/Los_Angeles"))
-        logger.info("[%s] inbound-lookup window_la=%s..%s name=%r", rid, start_d, end_d, name_clean)
+        logger.info("[%s] inbound-lookup window_la=%s..%s name_len=%s", rid, start_d, end_d, len(name_clean))
 
         patient_id = await get_patient_by_name(first_name, last_name, rid=rid)
         if not patient_id:

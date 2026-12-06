@@ -1,5 +1,10 @@
-fastapi
-httpx
-python-dotenv
-uvicorn
-apscheduler
+# Pinned to the versions the test suite runs green with (Dec 2026). Upgrade deliberately, one at a time.
+fastapi==0.165.2
+starlette==1.10.0
+pydantic==2.14.4
+httpx==0.29.0
+python-dotenv==1.2.4
+uvicorn==0.55.0
+apscheduler==3.11.3
+# DB_BACKEND=pg only (Part B); imported lazily, unused with the default REST backend
+asyncpg==0.32.0

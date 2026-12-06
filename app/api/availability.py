@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 
 from app.core.config import resolve_location
 from app.core.logger import logger
+from app.utils.log_safe import body_shape
 from app.models.requests import CheckAvailabilityRequest, inline_schema_refs
 from app.services.tebra_service import call_tebra_get_appointments
 from app.utils.time_utils import (
@@ -42,7 +43,7 @@ async def check_availability(request: Request):
         rid  = str(uuid4())[:8]
         body = await request.json()
         logger.info("[%s] ======== check-availability START ========", rid)
-        logger.info("[%s] check-availability body=%s", rid, body)
+        logger.info("[%s] check-availability body=%s", rid, body_shape(body))
 
         tool_call_id = None
         if "message" in body and "toolCalls" in body["message"]:

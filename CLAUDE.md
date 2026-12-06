@@ -13,12 +13,11 @@ FastAPI backend + background schedulers for the Rausch PT voice/SMS agents. Depl
 | New-lead intro SMS (optional) | `scheduler_leads_sms.py` | container `scheduler-leads-sms` |
 | Tebra → Supabase calendar sync | `scheduler_tebra_sync.py` | container `scheduler-tebra-sync` |
 | HTTPS reverse proxy | `Caddyfile` | container `caddy` |
-| `main.py` (root) | Duplicate of `app/main.py`; Docker runs `app.main:app` | — |
 
 ## External systems
 - **Vapi** — voice agents. Persona **Elliot** (Vapi voice `Elliot`, model `gpt-5.6-terra`, reasoning low, fast tier) on both outbound lead `a4fef714-…` and inbound (ID in `.env`); reminder `cdee681d-…`. Clinic FAQ is inlined in the prompts (no knowledge-base tool). Prompt sources + backups of older configs: `../../backups/vapi/`. GPT-Live test copies (not on any number): outbound `091ef3c2-…`, inbound `c27d440a-…`. Tools are Vapi `apiRequest`/function tools pointing at this API. Vapi MCP in `.mcp.json`.
 - **Tebra (Kareo) SOAP 2.1** — patients and appointments. See `app/services/CLAUDE.md`.
-- **Supabase** (project `aquzwrxukgukrpswjmdj`) — tables: `leads`, `appointments`, `inbound_calls`, `call_logs`, `notification_log`, `scheduled_callbacks`, `sms_conversations`. Multi-provider tables (Oct 30 2026, `migrations/`): `clinics`, `clinicians`, `clinician_services`, `clinician_hours`, `clinician_time_off`, `visit_types`, `tebra_appointments` (calendar copy), `tebra_sync_log`. Supabase MCP in `.mcp.json`.
+- **Supabase** (project `aquzwrxukgukrpswjmdj`) — tables: `leads`, `appointments`, `inbound_calls`, `call_logs`, `notification_log`, `scheduled_callbacks`, `sms_conversations`. All DB access goes through `app/db/` (`DB_BACKEND=rest` default | `pg`; contract `app/db/INTERFACE.md`). Multi-provider tables (Oct 30 2026, `migrations/`): `clinics`, `clinicians`, `clinician_services`, `clinician_hours`, `clinician_time_off`, `visit_types`, `tebra_appointments` (calendar copy), `tebra_sync_log`. Supabase MCP in `.mcp.json`.
 - **Twilio** — outbound SMS only (intro, confirmations, reminders). No inbound SMS handling in this repo (an n8n SMS agent handled replies).
 
 ## Call flows

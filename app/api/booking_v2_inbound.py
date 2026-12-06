@@ -70,13 +70,18 @@ from app.services.tebra_service import (
 )
 from app.services.twilio_service import _format_phone_e164
 from app.utils.booking_v2_logic import clinic_label, ids_tag, options_sentence, resolve_clinic, spoken_day
+from app.utils.keyed_lock import KeyedLocks
+from app.utils.log_safe import safe_args
 from app.utils.parser import build_vapi_response, extract_vapi_caller_number_from_body
+from app.utils.timing import StepTimer
 from app.utils.time_utils import CLINIC_TZ, format_12hr, la_to_utc, now_la, parse_time_to_24hr
 
 router = APIRouter(prefix="/v2", tags=["Booking v2 (multi-provider)"])
 
 # One in-flight change per Tebra appointment (a Vapi retry waits, then hits the idempotency checks).
-_APPT_LOCKS: dict[str, asyncio.Lock] = {}
+# In-process only (like _RESCHEDULED / _CANCELLED): the API must run with ONE uvicorn worker.
+# Locks are dropped again when nobody holds or waits for them (bug 9).
+_APPT_LOCKS = KeyedLocks()
 # old tebra id -> what the reschedule made (retry after "new created, old not yet deleted" is safe)
 _RESCHEDULED: dict[str, dict] = {}
 _MAX_PATIENTS = 3
@@ -260,6 +265,7 @@ def format_lookup_reply(items: list[dict], window_days: int) -> str:
 async def inbound_lookup_appointments_v2(request: Request):
     rid = str(uuid4())[:8]
     tool_call_id = None
+    timer = StepTimer(rid, "v2/inbound-lookup")
     try:
         args, tool_call_id, raw_body = await _parse(request)
         logger.info("[%s] ======== v2/inbound-lookup-appointments START ======== arg_keys=%s", rid, sorted(args))
@@ -269,7 +275,12 @@ async def inbound_lookup_appointments_v2(request: Request):
             return build_vapi_response(tool_call_id, "I need the caller's first and last name. Ask them to spell both, then call again.")
         caller = _caller_e164(raw_body, args, tool_call_id)
 
-        found = await find_patients_by_name(split[0], split[1], rid)
+        # patient search + reference data in parallel (reference is cached; an error only means "no names")
+        found, ref = await asyncio.gather(find_patients_by_name(split[0], split[1], rid), svc.load_reference_safe(rid))
+        timer.mark("patients+ref")
+        if isinstance(ref, calendar_store.CalendarStoreError):
+            logger.warning("[%s] v2/lookup reference load failed: %s", rid, ref)
+            ref = None
         if not found["ok"]:
             logger.error("[%s] v2/lookup GetPatients failed: %s", rid, found["error"])
             return build_vapi_response(tool_call_id, "I can't look up appointments right now. Tell the caller the front desk will call them back, and call update_inbound_status with crm_status manual_follow_up.")
@@ -283,31 +294,32 @@ async def inbound_lookup_appointments_v2(request: Request):
         start_d, end_d = _inbound_lookup_date_range_la()
         now = now_la()
         raw: list[dict] = []
-        for p in use:
-            res = await call_tebra_get_appointments_by_patient_id(str(p["id"]), start_d, end_d, rid=rid)
+        # one GetAppointments per patient, started together (the Tebra throttle still spaces them 1.1 s apart)
+        results = await asyncio.gather(*(call_tebra_get_appointments_by_patient_id(str(p["id"]), start_d, end_d, rid=rid)
+                                         for p in use))
+        for p, res in zip(use, results):
             if not res.get("ok"):
                 logger.error("[%s] v2/lookup GetAppointments failed patient=%s: %s", rid, p["id"], res.get("error_message"))
                 continue
             raw += [a for a in res.get("appointments") or []
                     if _keep_inbound_confirmation_status(a.get("confirmation_status")) and _is_upcoming_in_la(a, now)]
         appts = _sort_inbound_appointments(raw)
-
-        try:
-            ref = await svc.load_reference(rid)
-        except calendar_store.CalendarStoreError as e:
-            logger.warning("[%s] v2/lookup reference load failed: %s", rid, e)
-            ref = None
+        timer.mark("tebra_visits")
 
         selected = _clean(args.get("selected_tebra_appointment_id"))
         if selected:
             appts = [a for a in appts if str(a.get("tebra_appointment_id")) == selected]
 
-        live_cache: dict = {}
+        # clinician / clinic per visit + our appointments rows: batched, both at once (no per-visit round trips)
+        tids = [str(a["tebra_appointment_id"]) for a in appts]
+        details, sb_rows = await asyncio.gather(
+            svc.appointment_details_many([(t, a.get("appointment_date")) for t, a in zip(tids, appts)], rid),
+            svc.fetch_appointments_by_tebra_many(tids, rid))
+        timer.mark("details+rows")
         items: list[dict] = []
-        for a in appts:
-            tid = str(a["tebra_appointment_id"])
-            det = await svc.appointment_details(tid, a.get("appointment_date"), rid, live_cache=live_cache)
-            sb = await svc.fetch_appointment_by_tebra(tid, rid)
+        for tid, a in zip(tids, appts):
+            det = details.get(tid)
+            sb = sb_rows.get(tid)
             parts = _la_parts((det or {}).get("start_utc"))
             t24 = a.get("appointment_time_24hr") or ""
             start_min = parts[1] if parts else (int(t24[:2]) * 60 + int(t24[3:5]) if len(t24) >= 5 and t24[2] == ":" else None)
@@ -338,6 +350,8 @@ async def inbound_lookup_appointments_v2(request: Request):
     except Exception as e:
         logger.exception("[%s] Error in /v2/inbound-lookup-appointments: %s", rid, e)
         return build_vapi_response(tool_call_id, "Sorry, I had trouble looking up appointments. Please try again.")
+    finally:
+        timer.done()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -420,10 +434,10 @@ def _already_moved_msg(d: dict) -> str:
 async def reschedule_appointment_v2(request: Request):
     rid = str(uuid4())[:8]
     tool_call_id = None
+    timer = StepTimer(rid, "v2/reschedule")
     try:
         args, tool_call_id, raw_body = await _parse(request)
-        logger.info("[%s] ======== v2/reschedule-appointment START ======== args=%s", rid,
-                    {k: v for k, v in args.items() if k not in ("patient_full_name", "name")})
+        logger.info("[%s] ======== v2/reschedule-appointment START ======== args=%s", rid, safe_args(args))
         old_tid = _clean(args.get("tebra_appointment_id"))
         name = _clean(args.get("patient_full_name")) or _clean(args.get("name"))
         caller = _caller_e164(raw_body, args, tool_call_id)
@@ -442,8 +456,7 @@ async def reschedule_appointment_v2(request: Request):
         if start_min % 30:
             return build_vapi_response(tool_call_id, "Appointments start on the hour or half hour. Use a time from check_availability_v2.")
 
-        lock = _APPT_LOCKS.setdefault(old_tid, asyncio.Lock())
-        async with lock:
+        async with _APPT_LOCKS.hold(old_tid):
             # ── 1. Retry of a reschedule this process already made (new visit exists) ──
             # Any earlier move of this old visit (same or other slot) means: never book a second new visit.
             done = _RESCHEDULED.get(old_tid)
@@ -458,8 +471,9 @@ async def reschedule_appointment_v2(request: Request):
                 return build_vapi_response(tool_call_id, _already_moved_msg(done))
 
             # ── 2. The old visit: must still exist and belong to the caller ──
-            sb_old = await svc.fetch_appointment_by_tebra(old_tid, rid)
-            got = await call_tebra_get_appointment(old_tid, rid)
+            sb_old, got = await asyncio.gather(svc.fetch_appointment_by_tebra(old_tid, rid),
+                                               call_tebra_get_appointment(old_tid, rid))
+            timer.mark("old_visit")
             if not got or not got.get("StartTime"):
                 child = await svc.fetch_rescheduled_child(sb_old["id"], rid) if sb_old else None
                 if child and child.get("appointment_date") == date_s and str(child.get("appointment_time") or "")[:5] == f"{t[0]:02d}:{t[1]:02d}":
@@ -471,7 +485,14 @@ async def reschedule_appointment_v2(request: Request):
                         "tebra_id": child.get("tebra_appointment_id"), "old_tebra_id": old_tid}, idempotent=True))
                 return build_vapi_response(tool_call_id, "NOT FOUND: I can't find that appointment any more. Call inbound_lookup_appointments_v2 again and use an id from it.")
             patient_id = got.get("PatientId")
-            if not await _owns(patient_id, sb_old, caller, name, rid):
+
+            async def _child_of_old():
+                return await svc.fetch_rescheduled_child(sb_old["id"], rid) if sb_old else None
+
+            # owner check + "was it already moved?" row: both read-only, in parallel
+            owns, child = await asyncio.gather(_owns(patient_id, sb_old, caller, name, rid), _child_of_old())
+            timer.mark("owner+child")
+            if not owns:
                 logger.info("[%s] v2/reschedule ownership FAILED old=%s", rid, old_tid)
                 return build_vapi_response(tool_call_id, "NOT FOUND: that appointment isn't under the name and phone on this call. Ask for their first and last name, call inbound_lookup_appointments_v2, and use an id from it.")
 
@@ -483,7 +504,6 @@ async def reschedule_appointment_v2(request: Request):
 
             # An earlier reschedule (e.g. before a restart) already made the new visit but the old one is still in
             # Tebra: finish removing it, never book a second new visit.
-            child = await svc.fetch_rescheduled_child(sb_old["id"], rid) if sb_old else None
             if child:
                 ct = str(child.get("appointment_time") or "00:00")
                 prev = {"pid": int(child["tebra_provider_id"]) if child.get("tebra_provider_id") else None,
@@ -500,11 +520,13 @@ async def reschedule_appointment_v2(request: Request):
             if is_late_change(old_start, _now_utc()):
                 logger.info("[%s] v2/reschedule LATE CHANGE blocked old=%s start=%s", rid, old_tid, old_start.isoformat())
                 return build_vapi_response(tool_call_id, late_change_reply("move", _when_of(old_parts), old_tid))
-            det = await svc.appointment_details(old_tid, old_parts[0] if old_parts else None, rid)
+            det, ref = await asyncio.gather(svc.appointment_details(old_tid, old_parts[0] if old_parts else None, rid),
+                                            svc.load_reference_safe(rid))
+            ref = svc.unwrap(ref)
+            timer.mark("details+ref")
             old_pid = (det or {}).get("provider_id") or (sb_old or {}).get("tebra_provider_id")
             old_loc = (det or {}).get("location_id") or got.get("ServiceLocationId")
 
-            ref = await svc.load_reference(rid)
             clinic = resolve_clinic(_clean(args.get("location")) or (str(old_loc) if old_loc else None), ref["clinics"])
             if not clinic:
                 return build_vapi_response(tool_call_id, "I couldn't tell which clinic to use. Call again with location from check_availability_v2.")
@@ -535,6 +557,7 @@ async def reschedule_appointment_v2(request: Request):
             # ── 3. New slot must be open (their own old visit doesn't block it) ──
             open_now = await svc.open_slots_for(ref, clinic, {pid}, vt["minutes"], date_s, date_s, rid=rid,
                                                 exclude_tebra_ids=[old_tid])
+            timer.mark("engine")
             if not any(s.start_min == start_min for s in open_now):
                 alts = await _alternatives(ref, clinic, pid, service_line, vt["minutes"], date_s, start_min, None, rid)
                 logger.info("[%s] v2/reschedule slot not open pid=%s %s %s", rid, pid, date_s, t)
@@ -560,6 +583,7 @@ async def reschedule_appointment_v2(request: Request):
 
             # ── 5. LIVE Tebra check (ignoring their own old visit) ──
             live = await svc.live_provider_rows(pid, date_s, rid)
+            timer.mark("live")
             if not live["ok"]:
                 logger.error("[%s] v2/reschedule live check failed: %s", rid, live["error"])
                 return build_vapi_response(tool_call_id, "I couldn't confirm that time in our system right now. Their current appointment is unchanged. Tell them the front desk will call to move it, and call update_inbound_status with crm_status manual_follow_up.")
@@ -603,35 +627,45 @@ async def reschedule_appointment_v2(request: Request):
             logger.info("[%s] v2/reschedule NEW BOOKED tebra=%s patient=%s pid=%s %s %02d:%02d %smin (old=%s)",
                         rid, tebra_id, patient_id, pid, date_s, t[0], t[1], vt["minutes"], old_tid)
 
-            # ── 7. Then remove the OLD visit (never raises) ──
-            done["old_removed"] = await _finish_old(old_tid, sb_old, rid, done["old_date"])
-            try:   # the move itself worked; bookkeeping errors must not hide that from the caller
-                # ── 8. Supabase: calendar copy + appointments row for the new visit ──
-                try:
-                    await calendar_store.insert_tebra_appointment({
-                        "tebra_appointment_id": tebra_id, "tebra_provider_id": pid,
-                        "tebra_location_id": int(clinic["tebra_location_id"]), "start_at": start_utc, "end_at": end_utc,
-                        "duration_minutes": vt["minutes"], "status": "scheduled", "appt_type": "P",
-                        "tebra_patient_id": int(patient_id) if str(patient_id).isdigit() else None, "source": "ai_booking",
-                    }, rid)
-                except calendar_store.CalendarStoreError as e:
-                    logger.error("[%s] cache insert failed (sync will catch up): %s", rid, e)
+            timer.mark("create_new")
+            # ── 7. Then remove the OLD visit (never raises) — the NEW visit already exists in Tebra, so its
+            #       calendar-copy + appointments rows (step 8) are written at the same time ──
+            phone = (sb_old or {}).get("patient_phone") or caller
+            patient_name = name or (sb_old or {}).get("patient_name") or got.get("AppointmentName")
+            row = {
+                "tebra_appointment_id": tebra_id, "tebra_patient_id": patient_id,
+                "tebra_service_location_id": str(clinic["tebra_location_id"]), "tebra_reason_id": vt["reason_id"],
+                "service": service or "Physical Therapy", "location": label,
+                "appointment_date": date_s, "appointment_time": f"{t[0]:02d}:{t[1]:02d}",
+                "patient_name": patient_name, "patient_phone": phone, "status": "scheduled",
+                "practice_id": SUPABASE_PRACTICE_ID, "tebra_provider_id": pid, "provider_name": provider,
+                "visit_type": visit_type, "duration_minutes": vt["minutes"],
+                "end_time": f"{end_min // 60:02d}:{end_min % 60:02d}",
+                "rescheduled_from_id": (sb_old or {}).get("id"), "lead_id": (sb_old or {}).get("lead_id"),
+            }
 
-                phone = (sb_old or {}).get("patient_phone") or caller
-                patient_name = name or (sb_old or {}).get("patient_name") or got.get("AppointmentName")
-                row = {
-                    "tebra_appointment_id": tebra_id, "tebra_patient_id": patient_id,
-                    "tebra_service_location_id": str(clinic["tebra_location_id"]), "tebra_reason_id": vt["reason_id"],
-                    "service": service or "Physical Therapy", "location": label,
-                    "appointment_date": date_s, "appointment_time": f"{t[0]:02d}:{t[1]:02d}",
-                    "patient_name": patient_name, "patient_phone": phone, "status": "scheduled",
-                    "practice_id": SUPABASE_PRACTICE_ID, "tebra_provider_id": pid, "provider_name": provider,
-                    "visit_type": visit_type, "duration_minutes": vt["minutes"],
-                    "end_time": f"{end_min // 60:02d}:{end_min % 60:02d}",
-                    "rescheduled_from_id": (sb_old or {}).get("id"), "lead_id": (sb_old or {}).get("lead_id"),
-                }
-                sb = await supabase_insert_appointment({k: v for k, v in row.items() if v is not None})
-                done["sb_id"] = sb.get("id") if sb else None
+            async def _new_rows():
+                """Step 8: calendar copy + appointments row for the new visit. Returns the new row id (or None)."""
+                try:
+                    try:
+                        await calendar_store.insert_tebra_appointment({
+                            "tebra_appointment_id": tebra_id, "tebra_provider_id": pid,
+                            "tebra_location_id": int(clinic["tebra_location_id"]), "start_at": start_utc, "end_at": end_utc,
+                            "duration_minutes": vt["minutes"], "status": "scheduled", "appt_type": "P",
+                            "tebra_patient_id": int(patient_id) if str(patient_id).isdigit() else None, "source": "ai_booking",
+                        }, rid)
+                    except calendar_store.CalendarStoreError as e:
+                        logger.error("[%s] cache insert failed (sync will catch up): %s", rid, e)
+                    sb = await supabase_insert_appointment({k: v for k, v in row.items() if v is not None})
+                    return sb.get("id") if sb else None
+                except Exception as e:   # the move itself worked; bookkeeping errors must not hide that
+                    logger.exception("[%s] v2/reschedule bookkeeping after the move failed: %s", rid, e)
+                    return None
+
+            done["old_removed"], done["sb_id"] = await asyncio.gather(
+                _finish_old(old_tid, sb_old, rid, done["old_date"]), _new_rows())
+            timer.mark("old_removed+rows")
+            try:   # the move itself worked; bookkeeping errors must not hide that from the caller
                 if not done["sb_id"]:
                     logger.error("[%s] appointments insert FAILED (Tebra reschedule OK tebra=%s)", rid, tebra_id)
 
@@ -657,6 +691,8 @@ async def reschedule_appointment_v2(request: Request):
     except Exception as e:
         logger.exception("[%s] Error in /v2/reschedule-appointment: %s", rid, e)
         return build_vapi_response(tool_call_id, "Sorry, there was an error moving the appointment. Tell them the front desk will call to confirm. Do not say it was moved.")
+    finally:
+        timer.done()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -672,6 +708,7 @@ async def reschedule_appointment_v2(request: Request):
 async def inbound_cancel_appointment_v2(request: Request):
     rid = str(uuid4())[:8]
     tool_call_id = None
+    timer = StepTimer(rid, "v2/inbound-cancel")
     try:
         args, tool_call_id, raw_body = await _parse(request)
         logger.info("[%s] ======== v2/inbound-cancel-appointment START ======== tebra=%s confirmed=%s", rid,
@@ -682,10 +719,9 @@ async def inbound_cancel_appointment_v2(request: Request):
         if not tid:
             return build_vapi_response(tool_call_id, "Missing tebra_appointment_id. Call inbound_lookup_appointments_v2 first and use an id from it.")
 
-        lock = _APPT_LOCKS.setdefault(tid, asyncio.Lock())
-        async with lock:
-            sb = await svc.fetch_appointment_by_tebra(tid, rid)
-            got = await call_tebra_get_appointment(tid, rid)
+        async with _APPT_LOCKS.hold(tid):
+            sb, got = await asyncio.gather(svc.fetch_appointment_by_tebra(tid, rid), call_tebra_get_appointment(tid, rid))
+            timer.mark("visit")
             if not got or not got.get("StartTime"):
                 if tid in _CANCELLED or (sb and sb.get("status") == "cancelled"):
                     return build_vapi_response(tool_call_id, f"CANCELLED: that appointment is already cancelled. [ids (do not read aloud): tebra_id:{tid} repeat]")
@@ -702,11 +738,11 @@ async def inbound_cancel_appointment_v2(request: Request):
             if is_late_change(start, _now_utc()):
                 logger.info("[%s] v2/inbound-cancel LATE CHANGE blocked tebra=%s start=%s", rid, tid, start.isoformat())
                 return build_vapi_response(tool_call_id, late_change_reply("cancel", _when_of(parts), tid))
-            try:
-                ref = await svc.load_reference(rid)
-            except calendar_store.CalendarStoreError:
+            ref, det = await asyncio.gather(svc.load_reference_safe(rid),
+                                            svc.appointment_details(tid, parts[0] if parts else None, rid))
+            if isinstance(ref, calendar_store.CalendarStoreError):
                 ref = None
-            det = await svc.appointment_details(tid, parts[0] if parts else None, rid)
+            timer.mark("ref+details")
             who = _who(ref, (det or {}).get("provider_id") or (sb or {}).get("tebra_provider_id"), sb)
             where = _where(ref, (det or {}).get("location_id") or got.get("ServiceLocationId"), (sb or {}).get("location"))
             when = _when_of(parts)
@@ -720,7 +756,9 @@ async def inbound_cancel_appointment_v2(request: Request):
                     "cancel_appointment_v2 again with the same arguments plus confirmed=true. If they'd rather move it, "
                     "use the reschedule steps instead."))
 
-            if not await _delete_in_tebra(tid, rid, parts[0] if parts else None):
+            removed = await _delete_in_tebra(tid, rid, parts[0] if parts else None)
+            timer.mark("delete")
+            if not removed:
                 return build_vapi_response(tool_call_id, "I couldn't cancel it in our system right now. Tell them the front desk will call to confirm the cancellation, and call update_inbound_status with crm_status manual_follow_up. Do not say it is cancelled.")
             _PENDING_CONFIRMS.pop(confirm_key, None)
             _CANCELLED.add(tid)
@@ -750,3 +788,5 @@ async def inbound_cancel_appointment_v2(request: Request):
     except Exception as e:
         logger.exception("[%s] Error in /v2/inbound-cancel-appointment: %s", rid, e)
         return build_vapi_response(tool_call_id, "Sorry, there was an error cancelling. Do not say it is cancelled; tell them the front desk will call to confirm.")
+    finally:
+        timer.done()
