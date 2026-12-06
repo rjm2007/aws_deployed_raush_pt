@@ -12,12 +12,14 @@ FastAPI backend + background schedulers for the Rausch PT voice/SMS agents. Depl
 | Appointment reminders (24hr / 2hr) | `scheduler_reminders.py` | container `scheduler-reminders` |
 | New-lead intro SMS (optional) | `scheduler_leads_sms.py` | container `scheduler-leads-sms` |
 | Tebra → Supabase calendar sync | `scheduler_tebra_sync.py` | container `scheduler-tebra-sync` |
+| Database (Postgres 17, since Dec 6 2026) | `migrations/`, `ops/db/` | container `postgres` (no ports) |
+| CRM dashboard + lead form | frontend repo cloned at `~/rausch_form` | container `dashboard` (profile `dashboard`), https://performapractice.aibolt.ai |
 | HTTPS reverse proxy | `Caddyfile` | container `caddy` |
 
 ## External systems
 - **Vapi** — voice agents. Persona **Elliot** (Vapi voice `Elliot`, model `gpt-5.6-terra`, reasoning low, fast tier) on both outbound lead `a4fef714-…` and inbound (ID in `.env`); reminder `cdee681d-…`. Clinic FAQ is inlined in the prompts (no knowledge-base tool). Prompt sources + backups of older configs: `../../backups/vapi/`. GPT-Live test copies (not on any number): outbound `091ef3c2-…`, inbound `c27d440a-…`. Tools are Vapi `apiRequest`/function tools pointing at this API. Vapi MCP in `.mcp.json`.
 - **Tebra (Kareo) SOAP 2.1** — patients and appointments. See `app/services/CLAUDE.md`.
-- **Supabase** (project `aquzwrxukgukrpswjmdj`) — tables: `leads`, `appointments`, `inbound_calls`, `call_logs`, `notification_log`, `scheduled_callbacks`, `sms_conversations`. All DB access goes through `app/db/` (`DB_BACKEND=rest` default | `pg`; contract `app/db/INTERFACE.md`). Multi-provider tables (Oct 30 2026, `migrations/`): `clinics`, `clinicians`, `clinician_services`, `clinician_hours`, `clinician_time_off`, `visit_types`, `tebra_appointments` (calendar copy), `tebra_sync_log`. Supabase MCP in `.mcp.json`.
+- **Database** — LIVE = Postgres container on the EC2 (`DB_BACKEND=pg`, app role `app_rw`; backups hourly/daily in `~/backups` via cron, `ops/server/restore_test.sh`). Supabase (project `aquzwrxukgukrpswjmdj`) is the frozen rollback copy (`DB_BACKEND=rest` + `ops/db/reconcile.py --direction aws-to-supabase`, see `ops/CUTOVER.md`). Tables: `leads`, `appointments`, `inbound_calls`, `call_logs`, `notification_log`, `scheduled_callbacks`, `sms_conversations`. All DB access goes through `app/db/` (`DB_BACKEND=rest` default | `pg`; contract `app/db/INTERFACE.md`). Multi-provider tables (Oct 30 2026, `migrations/`): `clinics`, `clinicians`, `clinician_services`, `clinician_hours`, `clinician_time_off`, `visit_types`, `tebra_appointments` (calendar copy), `tebra_sync_log`. Supabase MCP in `.mcp.json`.
 - **Twilio** — outbound SMS only (intro, confirmations, reminders). No inbound SMS handling in this repo (an n8n SMS agent handled replies).
 
 ## Call flows
