@@ -173,8 +173,13 @@ async def _insert_call_log(
     notes: str | None = None,
     appointment_id: str | None = None,
     structured_output: dict | None = None,
+    transcript: list[dict] | None = None,
+    started_at: str | None = None,
+    ended_at: str | None = None,
 ) -> bool:
-    """Insert a row into call_logs. Returns True on success."""
+    """Insert a row into call_logs. Returns True on success.
+    Optional columns (structured_output, transcript, started_at, ended_at) are sent only when set,
+    so a call without them writes the same payload as before migration 009."""
     if outcome:
         outcome = _CALL_LOG_OUTCOME_MAP.get(outcome, "info_given")
 
@@ -193,6 +198,12 @@ async def _insert_call_log(
         data["appointment_id"] = appointment_id
     if structured_output:
         data["structured_output"] = structured_output
+    if transcript:
+        data["transcript"] = transcript
+    if started_at:
+        data["started_at"] = started_at
+    if ended_at:
+        data["ended_at"] = ended_at
 
     row = await db_call_logs.insert_call_log(data, rid)
     if row is None:

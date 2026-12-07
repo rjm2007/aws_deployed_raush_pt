@@ -42,6 +42,17 @@ create table tebra_appointments (
   appt_type text, tebra_patient_id bigint, source text default 'sync', synced_at timestamptz default now());
 create table tebra_sync_log (id bigserial primary key, started_at timestamptz not null default now(),
   finished_at timestamptz, window_start date, window_end date, rows int, ok boolean, error text);
+create table call_logs (
+  id uuid primary key default gen_random_uuid(), lead_id uuid, called_at timestamptz default now(), call_status text,
+  vapi_call_id text constraint call_logs_vapi_call_id_unique unique, duration_seconds int,
+  created_at timestamptz default now(), call_type text, call_direction text, outcome text, notes text,
+  appointment_id uuid, practice_id uuid, structured_output jsonb,
+  transcript jsonb, started_at timestamptz, ended_at timestamptz);
+create table inbound_calls (
+  id uuid primary key default gen_random_uuid(), call_id text not null unique, crm_status text not null,
+  appointment_id uuid, started_at timestamptz, ended_at timestamptz, duration_seconds int, route text, notes text,
+  practice_id uuid, created_at timestamptz not null default now(), updated_at timestamptz not null default now(),
+  caller_name text, caller_number text, location text, transcript jsonb);
 """
 
 
@@ -168,3 +179,144 @@ def test_calendar_window_replace_and_retention(pg):
         assert await calendar.delete_sync_logs_before(datetime(2000, 1, 1, tzinfo=timezone.utc)) == 0
         assert await calendar.delete_sync_logs_before(datetime(2100, 1, 1, tzinfo=timezone.utc)) == 1
     run(go())
+
+
+# ─── call transcripts (migration 009) ────────────────────────────────────────
+
+_T = [{"role": "agent", "text": "Hi ¿qué tal? 🙂", "t": 0.5}, {"role": "patient", "text": "Hello", "t": None}]
+
+
+def test_t10_transcripts_roundtrip_backfill_helpers(pg):
+    from app.db import call_logs, core, inbound_calls
+    from app.services import supabase_service
+
+    async def go():
+        assert await supabase_service._insert_call_log(
+            "r", None, "11111111-0000-0000-0000-000000000001", "customer-ended-call", 60, "outbound_new_lead",
+            transcript=_T, started_at="2026-12-01T17:00:00Z", ended_at="2026-12-01T17:01:00.5Z") is True
+        assert await supabase_service._insert_call_log(
+            "r", None, "11111111-0000-0000-0000-000000000002", "x", 5, "outbound_new_lead") is True
+        missing = await call_logs.fetch_missing_transcripts(10)
+        assert [m["vapi_call_id"] for m in missing] == ["11111111-0000-0000-0000-000000000002"]
+        assert set(missing[0]) == {"id", "vapi_call_id", "duration_seconds", "started_at", "ended_at", "created_at"}
+        assert await call_logs.fetch_missing_transcripts(10, "2100-01-01T00:00:00+00:00") == []
+        rid = missing[0]["id"]
+        assert await call_logs.fill_transcript(rid, {"transcript": _T, "started_at": "2026-12-01T17:00:00Z"}) is True
+        assert await call_logs.fill_transcript(rid, {"transcript": [{"role": "agent", "text": "x", "t": 1}]}) is False
+        rows = await core.select("call_logs", [core.eq("id", rid)], "transcript,started_at")
+        assert rows == [{"transcript": _T, "started_at": "2026-12-01T17:00:00+00:00"}]
+        assert await call_logs.fetch_missing_transcripts(10) == []
+
+        # inbound: webhook upsert saves it, a later status-tool upsert (no transcript key) keeps it
+        row, err = await supabase_service.supabase_upsert_inbound_call(
+            {"call_id": "ic1", "crm_status": "follow_up", "transcript": _T})
+        assert err is None and row["transcript"] == _T
+        row, err = await supabase_service.supabase_upsert_inbound_call({"call_id": "ic1", "crm_status": "complete"})
+        assert err is None and row["crm_status"] == "complete" and row["transcript"] == _T
+        await supabase_service.supabase_upsert_inbound_call({"call_id": "ic2", "crm_status": "follow_up"})
+        missing = await inbound_calls.fetch_missing_transcripts(10)
+        assert [m["call_id"] for m in missing] == ["ic2"]
+        assert await inbound_calls.fill_transcript(missing[0]["id"], {"transcript": _T}) is True
+        assert await inbound_calls.fill_transcript(missing[0]["id"], {"transcript": _T}) is False
+    run(go())
+
+
+def test_t10_missing_transcripts_keyset_paging(pg):
+    """`before` = last row's (created_at, id) walks every candidate exactly once, ties on created_at included."""
+    from app.db import call_logs, core, inbound_calls
+
+    async def go():
+        same = "2026-11-15T10:00:00+00:00"
+        for i in range(5):
+            await core.insert("call_logs", {"vapi_call_id": f"55555555-0000-0000-0000-00000000000{i}",
+                                            "call_status": "x", "created_at": same if i < 3 else f"2026-11-1{i}T09:00:00Z"})
+            await core.insert("inbound_calls", {"call_id": f"page-{i}", "crm_status": "follow_up",
+                                                "created_at": same if i < 3 else f"2026-11-1{i}T09:00:00Z"})
+        for mod, key in ((call_logs, "vapi_call_id"), (inbound_calls, "call_id")):
+            seen, before = [], None
+            while True:
+                page = await mod.fetch_missing_transcripts(2, "2026-11-01T00:00:00Z", before)
+                if not page:
+                    break
+                seen += [r[key] for r in page]
+                before = (page[-1]["created_at"], page[-1]["id"])
+            assert len(seen) == len(set(seen))
+            assert sum(1 for k in seen if k.startswith(("55555555", "page-"))) == 5
+    run(go())
+
+
+def test_t10_nul_transcript_never_drops_the_row(pg):
+    """Real Postgres rejects \\u0000 in jsonb (22P05): the extractor strips it, and if a bad transcript still
+    reaches the DB the call_log / inbound row is saved without it."""
+    from app.db import core
+    from app.services import supabase_service
+    from app.services.call_transcript import extract_transcript
+
+    bad = [{"role": "patient", "text": "a\x00b", "t": 1.0}]
+    cleaned = extract_transcript({"messages": [{"role": "user", "message": "a\x00b"}]})
+
+    async def go():
+        # outbound: raw NUL -> retry without transcript, times kept; cleaned -> saved as is
+        assert await supabase_service._insert_call_log(
+            "r", None, "44444444-0000-0000-0000-000000000001", "x", 5, "outbound_new_lead",
+            transcript=bad, started_at="2026-12-01T17:00:00Z") is True
+        assert await supabase_service._insert_call_log(
+            "r", None, "44444444-0000-0000-0000-000000000002", "x", 5, "outbound_new_lead", transcript=cleaned) is True
+        rows = await core.select("call_logs", [core.eq("vapi_call_id", "44444444-0000-0000-0000-000000000001")],
+                                 "transcript,started_at")
+        assert rows == [{"transcript": None, "started_at": "2026-12-01T17:00:00+00:00"}]
+        rows = await core.select("call_logs", [core.eq("vapi_call_id", "44444444-0000-0000-0000-000000000002")],
+                                 "transcript")
+        assert rows == [{"transcript": [{"role": "patient", "text": "ab", "t": None}]}]
+        # inbound: same
+        row, err = await supabase_service.supabase_upsert_inbound_call(
+            {"call_id": "ic-nul", "crm_status": "follow_up", "transcript": bad})
+        assert err is None and row["call_id"] == "ic-nul" and row["transcript"] is None
+        row, err = await supabase_service.supabase_upsert_inbound_call({"call_id": "ic-ok", "crm_status": "follow_up", "transcript": cleaned})
+        assert err is None and row["transcript"] == cleaned
+    run(go())
+
+
+def test_t10_retry_when_migration_not_applied(pg):
+    """DB without the 009 columns: call_log + inbound rows still save (transcript dropped)."""
+    from app.db import _pg
+    from app.services import supabase_service
+
+    async def ddl(sql):
+        c = await asyncpg.connect(pg)
+        try:
+            await c.execute(sql)
+        finally:
+            await c.close()
+
+    asyncio.run(ddl("alter table call_logs drop column transcript, drop column started_at, drop column ended_at;"
+                    "alter table inbound_calls drop column transcript"))
+    _pg._types.clear()
+    try:
+        async def go():
+            assert await supabase_service._insert_call_log(
+                "r", None, "22222222-0000-0000-0000-000000000001", "x", 5, "outbound_new_lead",
+                transcript=_T, started_at="2026-12-01T17:00:00Z") is True
+            row, err = await supabase_service.supabase_upsert_inbound_call(
+                {"call_id": "ic-old", "crm_status": "follow_up", "transcript": _T})
+            assert err is None and row["call_id"] == "ic-old" and "transcript" not in row
+        run(go())
+    finally:
+        asyncio.run(ddl("alter table call_logs add column transcript jsonb, add column started_at timestamptz,"
+                        " add column ended_at timestamptz; alter table inbound_calls add column transcript jsonb"))
+        _pg._types.clear()
+
+
+def test_t10_stale_type_cache_after_migration_still_logs(pg):
+    """Column cache read before 009 (jsonb cast as text -> 42804): the row still saves, without the transcript."""
+    from app.db import _pg
+    from app.services import supabase_service
+
+    async def go():
+        types = dict(await _pg.column_types("call_logs"))
+        types.pop("transcript")
+        _pg._types["call_logs"] = types   # what a process started before the migration would hold
+        assert await supabase_service._insert_call_log(
+            "r", None, "33333333-0000-0000-0000-000000000001", "x", 5, "outbound_new_lead", transcript=_T) is True
+    run(go())
+    _pg._types.clear()

@@ -35,6 +35,7 @@ from app.utils.parser import (
     extract_vapi_caller_number_from_body,
     vapi_response_content,
 )
+from app.services.call_transcript import extract_call_times, extract_transcript
 from app.services.twilio_service import twilio_send_sms
 from app.services.appointment_sms_service import build_appointment_sms, flush_pending_for_call
 from app.utils.log_safe import body_shape, mask_phone, safe_args
@@ -713,6 +714,15 @@ async def vapi_webhook(request: Request):
         ended_at     = report.get("endedAt") or call_obj.get("endedAt", "")
         summary      = report.get("summary") or (report.get("analysis") or {}).get("summary") or ""
 
+        # Full transcript + validated call times for the CRM Calls tab (never blocks the rest of the webhook)
+        transcript = log_started_at = log_ended_at = None
+        try:
+            transcript = extract_transcript(report)
+            log_started_at, log_ended_at, _ = extract_call_times(report)
+        except Exception as _te:
+            logger.warning("[%s] vapi-webhook transcript extract error: %s", rid, type(_te).__name__)
+        logger.info("[%s] vapi-webhook transcript lines=%s", rid, len(transcript) if transcript else 0)
+
         # Calculate duration in seconds
         duration_seconds = None
         if started_at and ended_at:
@@ -763,6 +773,7 @@ async def vapi_webhook(request: Request):
                     "route": variable_values.get("route") or variable_values.get("intent"),
                     "location": variable_values.get("location"),
                     "notes": (summary or None),
+                    "transcript": transcript,
                     "updated_at": _utc_now_iso(),
                 }
                 inbound_payload = {k: v for k, v in inbound_payload.items() if v is not None and v != ""}
@@ -922,6 +933,9 @@ async def vapi_webhook(request: Request):
                 outcome="voicemail" if is_voicemail else (current_outcome or ended_reason),
                 notes=summary if summary else (vm_note if is_voicemail else None),
                 structured_output=call_outcome,
+                transcript=transcript,
+                started_at=log_started_at,
+                ended_at=log_ended_at,
             )
             return JSONResponse(content={"ok": True})
 
@@ -990,6 +1004,9 @@ async def vapi_webhook(request: Request):
             outcome="voicemail" if is_voicemail else lead_outcome,
             notes=summary if summary else fallback_note,
             structured_output=call_outcome,
+            transcript=transcript,
+            started_at=log_started_at,
+            ended_at=log_ended_at,
         )
 
         return JSONResponse(content={"ok": True})

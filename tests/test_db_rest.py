@@ -309,3 +309,113 @@ def test_network_error_is_dberror(monkeypatch):
     with pytest.raises(core.DBError) as ei:
         run(core.select("leads", [core.eq("id", "x")]))
     assert ei.value.code == "network"
+
+
+# ─── call transcripts (migration 009) ────────────────────────────────────────
+
+_T = [{"role": "agent", "text": "Hi", "t": 0.5}]
+
+
+def test_t7_call_log_payload_unchanged_without_transcript(sb):
+    sb.replies = [(201, [{"id": "CL1"}])]
+    ok = run(supabase_service._insert_call_log("r", "L1", "v1", "customer-ended-call", 30, "outbound_new_lead",
+                                               outcome="manual", notes="n"))
+    assert ok is True
+    assert set(sb.body()) == {"lead_id", "vapi_call_id", "call_status", "duration_seconds", "call_type",
+                              "call_direction", "outcome", "notes", "practice_id"}
+
+
+def test_t7_call_log_payload_with_transcript_and_times(sb):
+    sb.replies = [(201, [{"id": "CL1"}])]
+    run(supabase_service._insert_call_log("r", "L1", "v1", "x", 30, "outbound_new_lead", transcript=_T,
+                                          started_at="2026-12-01T17:00:00Z", ended_at="2026-12-01T17:00:30Z"))
+    b = sb.body()
+    assert b["transcript"] == _T and b["started_at"] == "2026-12-01T17:00:00Z" and b["ended_at"].endswith("30Z")
+    sb.replies = [(201, [{"id": "CL2"}])]
+    run(supabase_service._insert_call_log("r", "L1", "v2", "x", 30, "outbound_new_lead", transcript=[],
+                                          started_at="", ended_at=None))
+    assert not {"transcript", "started_at", "ended_at"} & set(sb.body())
+
+
+def test_t8_call_log_retries_without_new_columns(sb):
+    sb.replies = [(400, {"code": "PGRST204", "message": "Could not find the 'transcript' column of 'call_logs'"}),
+                  (201, [{"id": "CL1"}])]
+    ok = run(supabase_service._insert_call_log("r", "L1", "v1", "x", 30, "outbound_new_lead", transcript=_T,
+                                               started_at="2026-12-01T17:00:00Z"))
+    assert ok is True and len(sb.requests) == 2
+    assert "transcript" in sb.body(0) and not {"transcript", "started_at", "ended_at"} & set(sb.body(1))
+    assert sb.body(1)["vapi_call_id"] == "v1"
+
+
+def test_t8_call_log_other_errors_no_retry(sb):
+    # unknown column but the payload has no new keys -> no retry; other error codes -> no retry
+    sb.replies = [(400, {"code": "PGRST204", "message": "Could not find the 'zzz' column"})]
+    assert run(supabase_service._insert_call_log("r", "L1", "v1", "x", 30, "outbound_new_lead")) is False
+    sb.replies = [(409, {"code": "23505", "message": "duplicate key"})]
+    assert run(supabase_service._insert_call_log("r", "L1", "v1", "x", 30, "t", transcript=_T)) is False
+    assert len(sb.requests) == 2
+    sb.replies = [(400, {"code": "PGRST204", "message": "x"}), (500, {"code": "XX000", "message": "boom"})]
+    assert run(supabase_service._insert_call_log("r", "L1", "v1", "x", 30, "t", transcript=_T)) is False
+    assert len(sb.requests) == 4
+
+
+def test_t8_inbound_upsert_retries_without_transcript(sb):
+    sb.replies = [(400, {"code": "PGRST204", "message": "Could not find the 'transcript' column of 'inbound_calls'"}),
+                  (201, [{"id": "R1"}])]
+    row, err = run(supabase_service.supabase_upsert_inbound_call({"call_id": "c1", "transcript": _T}))
+    assert row == {"id": "R1"} and err is None
+    assert "transcript" not in sb.body(1) and sb.q(1) == [("on_conflict", "call_id")]
+    # retry fails too -> same error codes as before
+    sb.replies = [(400, {"code": "PGRST204", "message": "x"}),
+                  (404, {"code": "PGRST205", "message": "Could not find the table 'public.inbound_calls'"})]
+    assert run(supabase_service.supabase_upsert_inbound_call({"call_id": "c1", "transcript": _T})) == (
+        None, "missing_table")
+
+
+def test_t8_bad_transcript_text_retries_without_transcript_only(sb):
+    """22P05 (e.g. NUL in jsonb): the row is saved again without the transcript, times are kept."""
+    sb.replies = [(400, {"code": "22P05", "message": "unsupported Unicode escape sequence"}),
+                  (201, [{"id": "CL1"}])]
+    ok = run(supabase_service._insert_call_log("r", "L1", "v1", "x", 30, "outbound_new_lead", transcript=_T,
+                                               started_at="2026-12-01T17:00:00Z", ended_at="2026-12-01T17:00:30Z"))
+    assert ok is True and len(sb.requests) == 2
+    assert "transcript" not in sb.body(1) and sb.body(1)["started_at"] == "2026-12-01T17:00:00Z"
+    sb.replies = [(400, {"code": "22P05", "message": "unsupported Unicode escape sequence"}),
+                  (201, [{"id": "R1"}])]
+    row, err = run(supabase_service.supabase_upsert_inbound_call({"call_id": "c1", "crm_status": "x", "transcript": _T}))
+    assert (row, err) == ({"id": "R1"}, None)
+    assert "transcript" in sb.body(2) and "transcript" not in sb.body(3)
+    assert sb.body(3)["call_id"] == "c1" and sb.body(3)["crm_status"] == "x"
+
+
+def test_t9_fetch_missing_transcripts_params(sb):
+    from app.db import call_logs
+    sb.replies = [(200, [{"id": "CL1", "vapi_call_id": "v"}]), (200, [{"id": "I1"}])]
+    assert run(call_logs.fetch_missing_transcripts(50, "2026-11-01T00:00:00+00:00")) == [
+        {"id": "CL1", "vapi_call_id": "v"}]
+    assert sb.path(0) == "/rest/v1/call_logs" and sb.q(0) == [
+        ("select", "id,vapi_call_id,duration_seconds,started_at,ended_at,created_at"), ("transcript", "is.null"),
+        ("vapi_call_id", "not.is.null"), ("created_at", "gte.2026-11-01T00:00:00+00:00"),
+        ("order", "created_at.desc,id.desc"), ("limit", "50")]
+    assert run(inbound_calls.fetch_missing_transcripts(10)) == [{"id": "I1"}]
+    assert sb.q(1) == [("select", "id,call_id,duration_seconds,started_at,ended_at,created_at"),
+                       ("transcript", "is.null"), ("order", "created_at.desc,id.desc"), ("limit", "10")]
+    sb.replies = [(200, [])]
+    run(inbound_calls.fetch_missing_transcripts(10, before=("2026-11-02T00:00:00+00:00", "I9")))
+    assert ("or", "(created_at.lt.2026-11-02T00:00:00+00:00,and(created_at.eq.2026-11-02T00:00:00+00:00,id.lt.I9))") \
+        in sb.q(2)
+    sb.replies = [(500, {"code": "XX000", "message": "boom"})]
+    assert run(inbound_calls.fetch_missing_transcripts(10)) == []
+
+
+def test_t9_fill_transcript_guarded_update(sb):
+    from app.db import call_logs
+    sb.replies = [(200, [{"id": "CL1"}]), (200, []), (500, {"code": "XX000", "message": "boom"})]
+    assert run(call_logs.fill_transcript("CL1", {"transcript": _T})) is True
+    r = sb.requests[0]
+    assert r.method == "PATCH" and sb.q(0) == [("id", "eq.CL1"), ("transcript", "is.null")]
+    assert sb.body(0) == {"transcript": _T} and r.headers["Prefer"] == "return=representation"
+    assert run(inbound_calls.fill_transcript("I1", {"transcript": _T})) is False   # already filled
+    assert sb.path(1) == "/rest/v1/inbound_calls"
+    assert run(call_logs.fill_transcript("CL1", {"transcript": _T})) is False      # error swallowed
+    assert run(call_logs.fill_transcript("", {"transcript": _T})) is False and len(sb.requests) == 3

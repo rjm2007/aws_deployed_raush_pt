@@ -72,12 +72,29 @@ Column constants: `COLS_V2_FETCH`, `COLS_V2_BY_TEBRA`, `COLS_V2_CHILD`, `COLS_V2
 | `async fetch_by_call_id(call_id) -> dict \| None` | `supabase_fetch_inbound_call_by_call_id` |
 | `async update_by_id(row_id, data) -> bool` | `supabase_update_inbound_call_by_id` |
 | `async fetch_latest_complete_by_caller(caller_number) -> dict \| None` | `supabase_fetch_latest_inbound_by_caller_number` (caller digits already normalized by caller) |
+| `async fetch_missing_transcripts(limit, since_iso=None, before=None) -> list[dict]` | NEW (009 backfill): one page of rows with `transcript is null`, cols `COLS_MISSING_TRANSCRIPT` (`id,call_id,duration_seconds,started_at,ended_at,created_at`), order `created_at desc, id desc`; `before=(created_at, id)` of the previous page's last row gives the next page; `[]` on error |
+| `async fill_transcript(row_id, data) -> bool` | NEW (009 backfill): UPDATE `id=row_id AND transcript is null`; True only when exactly 1 row changed (idempotent). Note: the `updated_at` trigger bumps that column |
+
+`upsert_inbound_call`: if the DB lacks the 009 column (`42703` / `PGRST204` / `42804`) and the payload has `transcript`
+(`NEW_INBOUND_KEYS`), it retries once without it (warning log) — the row still saves. Same for `22P05` (transcript
+text Postgres cannot store, e.g. a NUL char). Other errors: codes unchanged.
 
 ## call_logs / scheduled_callbacks
 | function | replaces |
 |---|---|
 | `call_logs.insert_call_log(data, rid="?") -> dict \| None` | POST in `_insert_call_log` (mapping/outcome logic stays in supabase_service) |
+| `call_logs.fetch_missing_transcripts(limit, since_iso=None, before=None) -> list[dict]` | NEW (009 backfill): one page, `transcript is null and vapi_call_id not null`, cols `id,vapi_call_id,duration_seconds,started_at,ended_at,created_at`, same order + `before` cursor as inbound; `[]` on error |
+| `call_logs.fill_transcript(row_id, data) -> bool` | NEW (009 backfill): UPDATE `id=row_id AND transcript is null`; True only when exactly 1 row changed (idempotent) |
 | `callbacks.insert_scheduled_callback(data) -> dict \| None` | `supabase_insert_scheduled_callback` |
+
+`insert_call_log`: if the DB lacks the 009 columns (`42703` / `PGRST204` / `42804`) and the payload has any of
+`NEW_CALL_LOG_KEYS` (`transcript, started_at, ended_at`), it retries once without them (warning log), so call logging
+keeps working on a DB where `migrations/009_call_transcripts.sql` is not applied yet. On `22P05` (bad transcript
+text) it retries once without `transcript` only (times kept). Rule: `call_logs.retry_drop_keys`.
+
+Transcript jsonb shape (both tables, built by `app/services/call_transcript.py`):
+`[{"role": "agent"|"patient", "text": str, "t": float|None}]` — `t` = seconds from call start; NULL = not saved.
+Transcripts hold PHI: log line counts only, never the text.
 
 ## notification_log (`app.db.notifications`)
 | function | replaces |
