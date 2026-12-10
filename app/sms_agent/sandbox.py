@@ -854,14 +854,15 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
         run_now = quiet_hours.next_release_utc(now)
         when = run_now.astimezone(CLINIC_TZ)
         held = f"{when.strftime('%a %b')} {when.day} at {format_12hr(when.hour, when.minute)} Pacific"
+        held_short = f"{format_12hr(when.hour, when.minute)} Pacific ({when.strftime('%a %b')} {when.day})"
         if emergency:
             replies.append(quiet_hours.EMERGENCY_REPLY)
             needs = _merge(needs, "possible emergency texted at night, 911 line sent")
             out["gate"] = _gate("emergency_911", f"Night + possible emergency: the 911 line goes out right away (code). "
                                                  f"Elliot's reply below is held until {held}.")
         else:
-            out["gate"] = _gate("quiet_hours_hold", f"Quiet hours (9 PM-8 AM Pacific): nothing goes out now. The reply "
-                                                    f"below is what Elliot would send at {held}.")
+            out["gate"] = _gate("quiet_hours_hold", f"Night hours (9 PM-8 AM Pacific): nothing is sent now. Elliot "
+                                                    f"would send this at {held_short}.")
     elif emergency:
         needs = _merge(needs, pipeline.DAY_EMERGENCY_REASON)
         out["gate"] = _gate(out["gate"]["blocked_by"], ((out["gate"]["note"] or "") + " Possible emergency (daytime): "

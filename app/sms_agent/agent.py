@@ -386,6 +386,129 @@ def guard(raw: str | None, st: _RunState, ctx) -> tuple[str | None, bool, str | 
     return text, False, None
 
 
+# ─── one question per text + no repeated question (cheap output guard, unit-tested) ──────────────────
+# "What brings you in today, and which clinic would you prefer?" or "Hi! What brings you in? Which clinic?" =
+# two questions. Offers ("Which time works best?"), choices ("Is 3 PM good, or should I look at Wednesday?") and
+# the night line "If this is an emergency, call 911." are one / none. On a hit run_agent asks the model once to
+# rewrite (no tools), else keeps only the first question (first_question()).
+NIGHT_LINE = "If this is an emergency, call 911."
+_Q_END = re.compile(r"\?+(?=[\s\"')\]]|$)")
+_SENT = re.compile(r"[^.!?]*(?:[.!?]+(?=[\s\"')\]]|$)|$)")
+_QWORD = (r"(?:what|which|where|when|who|why|how|do|does|did|are|is|was|were|can|could|would|will|should|shall|"
+          r"have|has|may|want|any)")
+_AUX = r"(?:would|do|does|did|is|are|can|could|will|should|have|has)"
+# the 2nd question glued on with "and": ", and which ..." / " and which clinic would you ..." / " and do you ..."
+_Q_JOIN = re.compile(
+    rf",\s*(?:and|also|plus)\s+(?:also\s+)?{_QWORD}\b"
+    rf"|\s(?:and|also)\s+(?:which|what|where|when|how|who)\s+(?:[\w'-]+\s+){{0,3}}?{_AUX}\s+(?:you|we|i)\b"
+    rf"|\s(?:and|also)\s+(?:do|does|did|are|is|can|could|would|will|have|has)\s+(?:you|your)\b",
+    re.IGNORECASE)
+_STARTS_Q = re.compile(rf"^[\W_]*(?:(?:and|so|also|then)\s+)?{_QWORD}\b", re.IGNORECASE)
+MULTI_Q_FIX = ("Your reply asks more than one question. Rewrite it as ONE short text with exactly ONE question: "
+               "only the next missing item. Keep the rest word for word (greeting, times, facts); only drop the extra "
+               "question. Do not call tools.")
+_GREETING_MARK = "welcome to rausch"
+REPEAT_Q_FIX = ("You already asked that question earlier in this thread and they did not answer it. Do not ask it "
+                "again the same way: ask the next missing item instead (usually the clinic: Laguna Niguel, Dana "
+                "Point or Mission Viejo), or rephrase it once with a concrete example. ONE question. Do not call tools.")
+
+
+def _sentences(text: str) -> list[str]:
+    return [s for s in (m.group(0) for m in _SENT.finditer(text)) if s.strip()]
+
+
+def _join_at(sentence: str) -> int:
+    """Index where a second question is glued on with 'and' inside a question sentence, or -1."""
+    if not sentence.rstrip().endswith("?"):
+        return -1
+    for m in _Q_JOIN.finditer(sentence):
+        before = sentence[:m.start()]
+        if any(_STARTS_Q.search(seg) for seg in re.split(r",\s*", before) if seg.strip()):
+            return m.start()
+    return -1
+
+
+def multi_question(text: str | None) -> bool:
+    """True when one text asks two or more questions. Pure (unit-tested)."""
+    t = str(text or "").replace(NIGHT_LINE, " ")
+    if len(_Q_END.findall(t)) >= 2:
+        return True
+    return any(_join_at(s) >= 0 for s in _sentences(t))
+
+
+def first_question(text: str) -> str:
+    """Keeps everything up to and including the FIRST question; a glued 'X, and which Y?' becomes 'X?'."""
+    out = []
+    for s in _sentences(text):
+        j = _join_at(s)
+        if j >= 0:
+            out.append(s[:j].rstrip(" ,;:") + "?")
+            break
+        out.append(s)
+        if _Q_END.search(s):
+            break
+    return "".join(out).strip() or text
+
+
+def _norm_q(s: str) -> str:
+    return " ".join(re.sub(r"[^a-z0-9 ]", " ", s.lower()).split())
+
+
+def _questions(text: str) -> list[str]:
+    return [_norm_q(s) for s in _sentences(str(text or "")) if s.rstrip().endswith("?") and _norm_q(s)]
+
+
+def repeated_question(text: str | None, recent: list[dict] | None) -> bool:
+    """True when the reply asks a question we already asked in one of our last two texts (same words).
+    Pure (unit-tested). Example: greeting asked 'What brings you in today?', they said 'I want to book', the
+    reply asks 'What brings you in today?' again."""
+    mine = set(_questions(str(text or "")))
+    if not mine:
+        return False
+    ours = [m for m in (recent or []) if m.get("direction") == "outbound"][-2:]
+    asked = {q for m in ours for q in _questions(m.get("message") or "")}
+    return bool(mine & asked)
+
+
+async def _rewrite_once(llm: LLM, messages: list[dict], draft: str, fix: str, deadline: float,
+                        rid: str) -> str | None:
+    """One extra model call (no tools) asking for a rewrite; None on any error / no time."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 3:
+        return None
+    try:
+        out = await asyncio.wait_for(
+            llm.chat(model=agent_model(), messages=messages + [{"role": "assistant", "content": draft},
+                                                               {"role": "user", "content": fix}],
+                     tools=None, timeout=remaining), timeout=remaining)
+    except Exception as e:
+        logger.warning("[%s] sms agent rewrite failed: %s", rid, type(e).__name__)
+        return None
+    return (out.get("content") or "").strip() or None
+
+
+async def _one_question(llm: LLM, messages: list[dict], text: str, st: "_RunState", ctx, deadline: float,
+                        rid: str, res: "AgentResult") -> tuple[str, str | None]:
+    """Two questions in one text, or the same question we already asked -> one rewrite (no tools), guarded again.
+    Still two questions after that (or no rewrite) -> keep only the first question. -> (text, needs_staff)."""
+    multi = multi_question(text)
+    repeat = not multi and repeated_question(text, getattr(ctx, "recent", None))
+    if not multi and not repeat:
+        return text, None
+    logger.info("[%s] sms agent reply rewrite: multi_q=%s repeat_q=%s", rid, multi, repeat)
+    raw = await _rewrite_once(llm, messages, text, MULTI_Q_FIX if multi else REPEAT_Q_FIX, deadline, rid)
+    if raw:
+        new, no_reply, staff = guard(raw, st, ctx)
+        if staff:
+            return new, staff
+        lost_greeting = _GREETING_MARK in text.lower() and _GREETING_MARK not in (new or "").lower()
+        if new and not no_reply and not lost_greeting:
+            text = new
+    if multi_question(text):
+        text = first_question(text)
+    return text, None
+
+
 # ─── fallback bookkeeping ────────────────────────────────────────────────────
 
 def _fallback_sent_recently(ctx, now_utc: datetime) -> bool:
@@ -485,6 +608,8 @@ async def run_agent(phone: str, new_msgs: list[dict], *, rid: str, llm: LLM | No
             calls = out.get("tool_calls") or []
             if not calls or tools is None:
                 text, no_reply, staff = guard(out.get("content"), st, ctx)
+                if text and not staff:
+                    text, staff = await _one_question(llm, messages, text, st, ctx, deadline, rid, res)
                 res.reply, res.no_reply = text, no_reply or not text
                 if notes:
                     res.tool_notes = " || ".join(notes[k] for k in ("done", "pending", "offer", "visits")

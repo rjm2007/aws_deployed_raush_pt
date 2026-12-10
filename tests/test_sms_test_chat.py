@@ -375,6 +375,46 @@ def test_night_hold_reply_at_8am(monkeypatch):
     assert "Friday, December 11, 2026, 8:00 AM" in fake.calls[0]["messages"][0]["content"]
 
 
+def test_night_hold_note_one_short_sentence(monkeypatch):
+    _llm(monkeypatch, [say("Happy to help! What day works?")])
+    note = _post(_body(texts=["can I book"], clock=NIGHT)).json()["gate"]["note"]
+    assert note == ("Night hours (9 PM-8 AM Pacific): nothing is sent now. Elliot would send this at "
+                    "8:00 AM Pacific (Fri Dec 11).")
+    assert ".." not in note and "held until" not in note.lower()
+
+
+GREETING = ("Hi, welcome to Rausch Physical Therapy & Wellness! This is Elliot, our AI scheduling assistant. "
+            "What brings you in today?")
+
+
+def test_screenshot_sequence_no_repeated_question(monkeypatch):
+    """new_person, weekday 10 AM: 'Hi' -> greeting; 'I want you to book an appointment' -> the model repeats the
+    greeting question -> one rewrite -> the clinic question."""
+    clinic_q = "Which clinic works best for you: Laguna Niguel, Dana Point or Mission Viejo?"
+    fake = _llm(monkeypatch, [say("What brings you in today?"), say(clinic_q)])
+    hist = [{"role": "user", "text": "Hi", "at": DAY}, {"role": "assistant", "text": GREETING, "at": DAY}]
+    r = _post(_body(texts=["I want you to book an appointment"], history=hist)).json()
+    assert r["replies"] == [clinic_q]
+    assert len(fake.calls) == 2 and fake.calls[1]["tools"] == []
+    assert "already asked" in fake.calls[1]["messages"][-1]["content"]
+
+
+def test_screenshot_two_questions_trimmed(monkeypatch):
+    two = ("What brings you in today, and which clinic would you prefer: Laguna Niguel, Dana Point or "
+           "Mission Viejo?")
+    fake = _llm(monkeypatch, [say(two), say(two)])          # the rewrite still has two -> keep the first
+    r = _post(_body(texts=["Hi"])).json()
+    assert r["replies"] == ["What brings you in today?"]
+    assert len(fake.calls) == 2
+
+
+def test_night_line_not_a_second_question(monkeypatch):
+    fake = _llm(monkeypatch, [say("Happy to help! Which clinic works best for you?")])
+    r = _post(_body(texts=["can I book"], clock=NIGHT)).json()
+    assert r["replies"] == ["Happy to help! Which clinic works best for you? " + quiet_hours.NIGHT_911_LINE]
+    assert len(fake.calls) == 1
+
+
 def test_night_emergency(monkeypatch):
     _llm(monkeypatch, [say("Please call 911 now. We're here when you're ready.")])
     r = _post(_body(texts=["I have chest pain and can't breathe"], clock=NIGHT)).json()

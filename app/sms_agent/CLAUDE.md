@@ -54,3 +54,8 @@ Test chat sandbox: `tests/test_sms_test_chat.py`.
 - S03: link filter strips only scheme / www. / IP+path / domain with a KNOWN TLD (`_TLDS`) at token end or before `/?#:`; Title-case last label (Dr.Smith, card.Thanks) kept; e-mails kept only for common providers + rauschpt.net; `_cap` exact 320.
 - Prompt: new texter always asked referral and insurance, one question per text; `DO NOT TEXT: prefers calls` rule; reschedule/cancel of a CONTEXT visit leaves the name out, never a name not on file.
 - Tests: `tests/test_sms_final_round.py`.
+
+## Test-chat UX fixes (Dec 10 2026, local, not deployed)
+- One question per text: `agent.multi_question` (2+ "?" or "X, and which/what/do you ...?" after a question) and `agent.repeated_question` (same question as one of our last 2 texts) -> `_one_question` asks the model ONCE to rewrite (no tools, claim guard runs again); still 2 questions -> `first_question` keeps only the first. Night 911 line / offers ("Which time works best?") / choices ("..., or should I ...?") count as one. Prompt: new-person order reason -> clinic -> referral -> insurance -> name, one per text; never re-ask an unanswered question the same way (vague answer -> next item, or rephrase once with an example).
+- Sandbox night-hold note: "Night hours (9 PM-8 AM Pacific): nothing is sent now. Elliot would send this at 8:00 AM Pacific (Fri Dec 11)."
+- Tests: `tests/test_sms_one_question.py` + 4 new in `tests/test_sms_test_chat.py`. Backups: `backups/sms_agent_testchat_ux_fixes/`.
