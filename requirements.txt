@@ -8,3 +8,5 @@ uvicorn==0.55.0
 apscheduler==3.11.3
 # DB_BACKEND=pg only (Part B); imported lazily, unused with the default REST backend
 asyncpg==0.32.0
+# SMS agent (app/sms_agent/llm.py); imported lazily, unused until OPENAI_API_KEY is set
+openai==1.109.1

@@ -33,4 +33,7 @@ def check_server_key(log) -> bool:
     return True
 
 
-__all__ = ["DBError", "backend_name", "init_db", "close_db", "check_server_key"]
+# Table modules (import as `from app.db import sms, sms_threads, ...`).
+from app.db import sms, sms_threads  # noqa: E402,F401  (SMS agent, migrations/011)
+
+__all__ = ["sms", "sms_threads", "DBError", "backend_name", "init_db", "close_db", "check_server_key"]

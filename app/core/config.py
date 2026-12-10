@@ -212,3 +212,35 @@ def service_line_for(service: str | None) -> tuple[str | None, bool]:
         if key in s:
             return line, line is not None
     return "physical_therapy", True
+
+
+# ─── Two-way SMS agent "Elliot" (app/sms_agent, webhook POST /api/v1/sms/inbound) ────────────────
+# Safe defaults: agent OFF and record mode (no real texts) until the user flips them.
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int((os.getenv(name) or "").strip() or default)
+    except ValueError:
+        return default
+
+
+def _env_flag(name: str, default: str = "0") -> bool:
+    return (os.getenv(name) or default).strip().lower() in ("1", "true", "yes", "on")
+
+
+SMS_AGENT_ENABLED       = _env_flag("SMS_AGENT_ENABLED", "0")    # 0 = inbound texts stored only, no replies
+SMS_SEND_MODE           = (os.getenv("SMS_SEND_MODE") or "record").strip().lower()   # live | record
+SMS_WEBHOOK_URL         = (os.getenv("SMS_WEBHOOK_URL") or "").strip()   # public URL Twilio signs
+SMS_SKIP_SIGNATURE      = _env_flag("SMS_SKIP_SIGNATURE", "0")   # local tests only
+SMS_DEBOUNCE_SECONDS    = _env_int("SMS_DEBOUNCE_SECONDS", 15)
+SMS_DEBOUNCE_MAX_SECONDS = _env_int("SMS_DEBOUNCE_MAX_SECONDS", 60)
+SMS_QUIET_START         = _env_int("SMS_QUIET_START", 21)        # 9 PM America/Los_Angeles
+SMS_QUIET_END           = _env_int("SMS_QUIET_END", 8)           # 8 AM America/Los_Angeles
+SMS_RATE_MAX_PER_2MIN   = _env_int("SMS_RATE_MAX_PER_2MIN", 15)   # a burst of short texts that adds up to
+                                                                   # one normal message is never limited (pipeline)
+SMS_RATE_MAX_PER_DAY    = _env_int("SMS_RATE_MAX_PER_DAY", 40)
+SMS_OWN_KEYWORD_REPLIES = _env_flag("SMS_OWN_KEYWORD_REPLIES", "0")   # 0 = Twilio Advanced Opt-Out answers
+                                                                   # STOP/START/HELP (no double reply)
+SMS_AGENT_MODEL         = (os.getenv("SMS_AGENT_MODEL") or "gpt-5.6-luna").strip()
+SMS_SUMMARY_MODEL       = (os.getenv("SMS_SUMMARY_MODEL") or "gpt-5.6-luna").strip()
+OPENAI_API_KEY          = (os.getenv("OPENAI_API_KEY") or "").strip()   # from the client later; empty = no AI
+SMS_PAUSE_CALL_MINUTES  = _env_int("SMS_PAUSE_CALL_MINUTES", 30)  # schedulers read os.getenv directly

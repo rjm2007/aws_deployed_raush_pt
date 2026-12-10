@@ -380,6 +380,8 @@ async def inbound_caller_lookup(request: Request):
     timer = StepTimer(rid, "inbound-caller-lookup")
     variants = _phone_digits_variants(phone_raw)
     leads, appts = await asyncio.gather(_fetch_leads_by_phone(variants), _fetch_upcoming_appointments_by_phone(variants))
+    # SMS-agent placeholder leads ("Unknown texter ***1234"; old "Text from ***1234") are not a person: never offer their name.
+    leads = [l for l in leads if not str(l.get("full_name") or "").startswith(db_leads.PLACEHOLDER_NAME_PREFIXES)]
     timer.mark("leads+appts")
 
     upcoming = []

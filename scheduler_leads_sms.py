@@ -21,13 +21,18 @@
 #   (scheduler_leads waits that long for the intro text before calling a new lead anyway).
 # - Optional: LEADS_SMS_BATCH_SIZE (default 25)
 # - Optional: LEADS_SMS_DRY_RUN=1 (log only, no Twilio send, no notification_log insert)
+# - Optional: LEADS_SMS_SKIP_IF_TEXTED_DAYS (default 30; 0 = off). A new lead whose phone already texted us
+#   (inbound, SMS agent) in that window gets NO intro; it moves to message_sent + sms_sent_at=now instead.
+#   DB error / old app.db without sms.recent_inbound_phones -> intro sent as before.
+# - Opted out (lead metadata.do_not_text, or the phone's sms_threads.opted_out after STOP): NO intro; the lead
+#   moves to message_sent + sms_sent_at=now like above (STOP stops texts only, the caller still calls later).
 # ─────────────────────────────────────────────────────────────────────────────
 
 import asyncio
 import base64
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
 
@@ -39,6 +44,7 @@ from app.db import backend_name, check_server_key  # noqa: E402
 from app.db import leads as db_leads  # noqa: E402
 from app.db import notifications as db_notifications  # noqa: E402
 from app.db import sms as db_sms  # noqa: E402
+from app.db import sms_threads as db_sms_threads  # noqa: E402
 
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID")
 TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN")
@@ -60,6 +66,7 @@ POLL_SECONDS = max(5, min(300, _int_env("LEADS_SMS_POLL_SECONDS", 30)))
 NEW_LEAD_SMS_GRACE_SECONDS = _int_env("LEADS_NEW_LEAD_SMS_GRACE_SECONDS", 60)
 BATCH_SIZE = max(1, min(200, _int_env("LEADS_SMS_BATCH_SIZE", 25)))
 DRY_RUN = (os.getenv("LEADS_SMS_DRY_RUN") or "").strip().lower() in ("1", "true", "yes")
+SKIP_IF_TEXTED_DAYS = max(0, _int_env("LEADS_SMS_SKIP_IF_TEXTED_DAYS", 30))
 
 NOTIFICATION_TYPE = "sms_lead_intro"
 
@@ -135,7 +142,7 @@ async def send_intro_for_lead(lead: dict, already_sent: set[str] | None = None) 
     """already_sent: lead IDs with a sent intro (one batched query per poll). None = check this lead alone."""
     lead_id = lead.get("id")
     phone = lead.get("phone") or ""
-    if not lead_id or not phone:
+    if not lead_id or not phone or do_not_text(lead):
         return
 
     phone_e164 = _format_phone_e164(phone)
@@ -210,6 +217,61 @@ async def send_intro_for_lead(lead: dict, already_sent: set[str] | None = None) 
         )
 
 
+async def phones_that_texted(leads: list[dict]) -> set[str]:
+    """E.164 phones among `leads` that sent us an inbound text in the last SKIP_IF_TEXTED_DAYS.
+    Empty set on any problem (missing function, None = DB error, exception) -> old behavior."""
+    if SKIP_IF_TEXTED_DAYS <= 0:
+        return set()
+    fn = getattr(db_sms, "recent_inbound_phones", None)
+    if fn is None:
+        return set()
+    phones = sorted({p for p in (_format_phone_e164(l.get("phone")) for l in leads) if p})
+    if not phones:
+        return set()
+    since = (datetime.now(timezone.utc) - timedelta(days=SKIP_IF_TEXTED_DAYS)).isoformat()
+    try:
+        recent = await fn(phones, since)
+    except Exception as e:
+        logger.warning("texted-phone check failed (%s) -> intros as before", type(e).__name__)
+        return set()
+    return {p for p in (_format_phone_e164(str(x)) for x in (recent or ())) if p}
+
+
+async def phones_opted_out(leads: list[dict]) -> set[str]:
+    """E.164 phones among `leads` whose sms_threads row is opted out (STOP). Empty set on any problem
+    (no table before migration 011 -> get() returns None)."""
+    out: set[str] = set()
+    for p in sorted({p for p in (_format_phone_e164(l.get("phone")) for l in leads) if p}):
+        try:
+            th = await db_sms_threads.get(p)
+        except Exception:
+            th = None
+        if th and th.get("opted_out"):
+            out.add(p)
+    return out
+
+
+def do_not_text(lead: dict) -> bool:
+    return bool((lead.get("metadata") or {}).get("do_not_text"))
+
+
+async def skip_intro_for_texter(lead: dict, why: str = "phone already texted us") -> None:
+    """Phone is already texting with the SMS agent: no intro. Same next state as a sent intro
+    (message_sent + sms_sent_at=now) so the caller waits the normal delay; no notification_log row."""
+    lead_id = lead.get("id")
+    if not lead_id:
+        return
+    logger.info("lead_intro skipped (%s) lead_id=%s phone=%s dry_run=%s",
+                why, lead_id, mask_phone(lead.get("phone")), DRY_RUN)
+    if DRY_RUN:
+        return
+    await db_leads.update_lead(
+        lead_id,
+        {"queue_status": "message_sent", "sms_sent_at": now_iso(), "updated_at": now_iso()},
+        rid="intro",
+    )
+
+
 async def poll_once() -> None:
     """1 query for new leads + 1 batched dedupe query (was 1 + one per lead)."""
     leads = await db_leads.fetch_new_leads(BATCH_SIZE)
@@ -218,7 +280,19 @@ async def poll_once() -> None:
     already = await db_notifications.lead_ids_already_sent([l.get("id") for l in leads], NOTIFICATION_TYPE)
     if already is None:
         return   # dedupe unknown -> try again next poll instead of risking duplicate texts
-    await asyncio.gather(*[send_intro_for_lead(l, already) for l in leads])
+    todo = [l for l in leads if str(l.get("id")) not in already]
+    texted = await phones_that_texted(todo)
+    opted = await phones_opted_out(todo)
+    jobs = []
+    for l in leads:
+        fresh = str(l.get("id")) not in already
+        if fresh and (do_not_text(l) or _format_phone_e164(l.get("phone")) in opted):
+            jobs.append(skip_intro_for_texter(l, "opted out of texts"))
+        elif texted and fresh and _format_phone_e164(l.get("phone")) in texted:
+            jobs.append(skip_intro_for_texter(l))
+        else:
+            jobs.append(send_intro_for_lead(l, already))
+    await asyncio.gather(*jobs)
 
 
 async def main() -> None:

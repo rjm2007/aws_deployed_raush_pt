@@ -12,6 +12,18 @@ from app.db.core import DBError, eq, in_, lt, lte
 
 T = "leads"
 
+# Name of the placeholder lead the SMS agent makes for a texter with no lead ("Unknown texter ***1234", see
+# app/sms_agent/pipeline.placeholder_lead_row). The live voice caller lookup drops leads with this prefix.
+PLACEHOLDER_NAME_PREFIX = "Unknown texter ***"
+# Older name of the same placeholder (before Dec 10 2026). Still skipped everywhere in case such a row exists.
+OLD_PLACEHOLDER_NAME_PREFIXES = ("Text from ***",)
+PLACEHOLDER_NAME_PREFIXES = (PLACEHOLDER_NAME_PREFIX,) + OLD_PLACEHOLDER_NAME_PREFIXES
+
+
+def is_placeholder_name(name) -> bool:
+    """True when a lead full_name is an SMS-agent placeholder (current or old prefix), never a real person."""
+    return str(name or "").startswith(PLACEHOLDER_NAME_PREFIXES)
+
 COLS_V2 = ("id,full_name,phone,service_of_interest,preferred_location,queue_status,lead_outcome,"
            "tebra_patient_id,metadata,notes")
 COLS_STATUS = "id,queue_status,lead_outcome,call_attempts,last_called_at"
@@ -20,7 +32,7 @@ COLS_CALLER_LOOKUP = ("id,full_name,phone,service_of_interest,preferred_location
                       "created_at,updated_at")
 COLS_CALL_CANDIDATE = ("id,full_name,phone,service_of_interest,preferred_location,call_attempts,created_at,"
                        "updated_at,sms_sent_at,queue_status,notes")
-COLS_INTRO = "id,full_name,phone,service_of_interest,preferred_location,created_at,queue_status"
+COLS_INTRO = "id,full_name,phone,service_of_interest,preferred_location,created_at,queue_status,metadata"
 
 # Postgres function from migrations/005_merge_lead_metadata.sql. Until it is applied, REST falls back to
 # read-modify-write (old behaviour). A missing function is re-checked every 10 minutes.
@@ -112,12 +124,13 @@ async def _pg_merge(lead_id: str, body: dict, patch: dict) -> None:
     await _pg.execute(sql, q.args, op="update", table=T)
 
 
-async def find_leads_by_phones(phone_variants: list[str], limit: int = 10) -> list[dict]:
+async def find_leads_by_phones(phone_variants: list[str], limit: int = 10,
+                              columns: str = COLS_CALLER_LOOKUP) -> list[dict]:
     """ALL leads sharing this phone (family members / typos share numbers), newest update first."""
     if not phone_variants:
         return []
     try:
-        return await core.select(T, [in_("phone", phone_variants)], COLS_CALLER_LOOKUP,
+        return await core.select(T, [in_("phone", phone_variants)], columns,
                                  order="updated_at.desc", limit=limit)
     except DBError as e:
         logger.warning("caller_lookup leads failed: %s", e)
@@ -176,3 +189,14 @@ async def fetch_new_leads(batch_size: int) -> list[dict]:
     except DBError as e:
         logger.warning("new leads fetch failed: %s", e)
         return []
+
+
+async def insert_lead(data: dict, rid: str = "?") -> dict | None:
+    """INSERT one lead (SMS agent save_contact). Returns the new row (with id) or None. Caller sends
+    email ('' when unknown — NOT NULL) and an E.164 phone."""
+    try:
+        rows = await core.insert(T, data)
+        return rows[0] if rows else None
+    except DBError as e:
+        logger.error("[%s] db leads insert failed: %s", rid, e)
+        return None

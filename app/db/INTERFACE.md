@@ -27,6 +27,8 @@ from app.db import DBError, init_db, close_db, backend_name
 | `backend_name() -> str` | `"rest"` or `"pg"` |
 
 ## leads (`app.db.leads`)
+
+`PLACEHOLDER_NAME_PREFIX = "Unknown texter ***"`: name prefix of the SMS agent's placeholder lead (`pipeline.placeholder_lead_row`). `OLD_PLACEHOLDER_NAME_PREFIXES = ("Text from ***",)` (name before Dec 10 2026); `PLACEHOLDER_NAME_PREFIXES` = both; `is_placeholder_name(name)`. The live voice `inbound-caller-lookup` and `context.is_placeholder` drop leads whose `full_name` starts with either (R09; name filter only, no new columns or HTTP calls).
 Column constants: `COLS_V2` (`id,full_name,phone,service_of_interest,preferred_location,queue_status,lead_outcome,tebra_patient_id,metadata,notes`),
 `COLS_STATUS` (`id,queue_status,lead_outcome,call_attempts,last_called_at`), `COLS_WEBHOOK` (`id,queue_status,lead_outcome,call_attempts,notes,metadata`),
 `COLS_CALLER_LOOKUP` (`id,full_name,phone,service_of_interest,preferred_location,queue_status,tebra_patient_id,created_at,updated_at`).
@@ -36,10 +38,10 @@ Column constants: `COLS_V2` (`id,full_name,phone,service_of_interest,preferred_l
 | `async fetch_lead(lead_id, columns=COLS_V2, rid="?") -> dict \| None` | `booking_v2_service.fetch_lead`; leads.py update-lead-status GET (`columns=COLS_STATUS`); webhook GET (`columns=COLS_WEBHOOK`) |
 | `async update_lead(lead_id, data, rid="?") -> bool` | `supabase_service.supabase_update_lead` (plain PATCH, body as given) |
 | `async update_lead_with_metadata(lead_id, data, metadata_patch=None, rid="?") -> bool` | `booking_v2_service.update_lead` — same semantics (`updated_at` setdefault, metadata merged) but the merge is ATOMIC (bug 7: RPC `merge_lead_metadata`, fallback read-modify-write until the RPC exists) |
-| `async find_leads_by_phones(phone_variants: list[str], limit=10) -> list[dict]` | leads.py `_fetch_leads_by_phone` (same filter `phone=in.(…)`, order `updated_at.desc`) |
+| `async find_leads_by_phones(phone_variants: list[str], limit=10, columns=COLS_CALLER_LOOKUP) -> list[dict]` | leads.py `_fetch_leads_by_phone` (same filter `phone=in.(…)`, order `updated_at.desc`). Optional `columns=` (SMS agent asks `id,metadata,updated_at` for opt-out / needs-staff checks) |
 | `async fetch_call_candidates(batch_size: int, now_utc: datetime) -> dict[str, list[dict]]` | scheduler_leads 4 GETs, same filters, now run in parallel (asyncio.gather). Keys `new`, `in_progress`, `follow_up`, `message_sent`; rows include `queue_status` |
 | `async claim_lead(lead_id, expected_status, data) -> bool` | conditional PATCH `id=eq.X&queue_status=eq.<expected>`; False = someone else changed it (bug 3) |
-| `async fetch_new_leads(batch_size) -> list[dict]` | scheduler_leads_sms poll |
+| `async fetch_new_leads(batch_size) -> list[dict]` | scheduler_leads_sms poll; `COLS_INTRO` includes `metadata` (intro skipped when `metadata.do_not_text`) |
 
 ## appointments (`app.db.appointments`)
 Column constants: `COLS_V2_FETCH`, `COLS_V2_BY_TEBRA`, `COLS_V2_CHILD`, `COLS_V2_RECENT`, `COLS_SMS` (= appointment_sms `_APPT_SELECT`), `COLS_WEBHOOK_SMS`, `COLS_CALLER_LOOKUP`, `COLS_REMINDER_24`, `COLS_REMINDER_2`.
@@ -108,7 +110,49 @@ Transcripts hold PHI: log line counts only, never the text.
 | `async fetch_pending_sms(limit=500) -> list[dict] \| None` | `flush_stale_pending` GET (`None` = error) |
 
 ## sms_conversations (`app.db.sms`)
-| `async insert_message(row) -> bool` | scheduler inserts into `sms_conversations` |
+Never raises. Phones are matched on all their stored formats (`phone_variants(phone)`). Message rows returned as
+`id, role, direction, message, intent, created_at, lead_id, meta` (`meta` only after 011). `intent`: `None` = intro
+text, `elliot` = agent reply, `elliot_auto` = fixed keyword / MMS / fallback / 911 reply (dashboard labels: Intro text / Elliot / Reply).
+| function | notes |
+|---|---|
+| `async insert_message(row) -> bool` | unchanged: scheduler inserts into `sms_conversations` |
+| `async insert_inbound(row) -> "new" \| "duplicate" \| "error"` | webhook store; `duplicate` = same `twilio_sid` already stored (unique index, 011) → webhook stops |
+| `async insert_outbound(row) -> dict \| None` | outbox inserts the row FIRST with status `sending` (at-most-once send) |
+| `async set_status(row_id, status, twilio_sid=None) -> bool` | `sent / recorded / failed / skipped` after the send |
+| `async recent_messages(phone, limit=20) -> list[dict]` | oldest first (agent context) |
+| `async inbound_after(phone, after_iso \| None) -> list[dict]` | unanswered inbound texts (after `sms_threads.replied_upto`) |
+| `async count_inbound_since(phone, since_iso) -> int` | rate limit |
+| `async recent_inbound_phones(phones, since_iso) -> set[str] \| None` | which of `phones` texted at/after since (returned as given, matched on last 10 digits). `None` = DB error. Reads `sms_conversations` only — works without 011. Used by `scheduler_leads.py` (call pause) and `scheduler_leads_sms.py` (skip intro); both treat `None` / missing function as "no pause" |
+| `async link_phone_to_lead(phone, lead_id) -> int` | back-links this phone's rows with no lead (unknown texter → `save_contact`) |
+| `async stale_sending(older_than_iso) -> list[dict]` | stuck-`sending` sweep → `failed` + ONE needs-staff flag per phone, never resent. Startup: every row from before process start; every 30 s debounce poll: rows > 2 min old |
+
+Before 011: inserts with the new keys (`status`, `meta`) hitting a missing column (`42703` / `PGRST204` / `42804`) retry once without them.
+
+## sms_threads (`app.db.sms_threads`, NEW table in 011)
+One row per texting phone (E.164 PK). Never raises; before 011 every call returns `None` / `False` / `[]` (missing
+table logged at most once per 10 min) → the webhook only stores messages. Columns: `phone, lead_id, summary,
+summary_upto, opted_out, opted_out_at, needs_staff, needs_staff_reason, needs_staff_at, last_inbound_at,
+last_outbound_at, pending_since, pending_reply_at, pending_seq, held_reason, processing_until, replied_upto, created_at, updated_at`.
+| function | notes |
+|---|---|
+| `async get(phone) -> dict \| None` | |
+| `meta_lock(phone)` (async ctx manager) | short in-memory per-phone lock; the webhook holds it around `sms.insert_inbound` + `touch_inbound` (duplicate-sid check and the read-modify-write of `pending_seq`). ONE uvicorn worker only |
+| `async touch_inbound(phone, lead_id, now_iso, debounce_s, max_s) -> dict \| None` | `pending_seq += 1`; `pending_since` if empty; `pending_reply_at = min(pending_since + max_s, now + debounce_s)`; `last_inbound_at = now` |
+| `async claim(phone, seq, lease_until_iso, now_iso=None) -> bool` | worker lease, only if `pending_seq == seq` and no live lease (`processing_until` null or < `now_iso`). Optional `now_iso` (default real now) so fake-clock tests and the pipeline use the same clock |
+| `async finish(phone, seq, replied_upto_iso, *, clear_pending, held_reason=None) -> bool` | release lease, move `replied_upto`; clears pending only if no newer text arrived |
+| `async defer(phone, until_iso, held_reason) -> bool` | quiet hours: keep pending, answer at `until_iso` (08:00 PT) |
+| `async fetch_due(now_iso, limit=50) -> list[dict]` | restart recovery + 08:00 release (`phone, pending_reply_at, pending_seq`) |
+| `async set_lead(phone, lead_id)` · `set_opt_out(phone, opted_out)` · `set_needs_staff(phone, reason \| None)` · `save_summary(phone, summary, upto_iso)` | `-> bool` |
+
+Opt-out is ALSO copied to `leads.metadata.do_not_text = true`; needs-staff ALSO to `leads.metadata.sms_needs_staff = {reason, at, best_time}` (dashboard reads the lead copy only, never `sms_threads`).
+
+## SMS agent additions in other modules
+| function | notes |
+|---|---|
+| `leads.insert_lead(data, rid="?") -> dict \| None` | `save_contact`: `email=''` (NOT NULL), E.164 phone, `source_campaign='sms_inbound'`, `queue_status='message_sent'`, `sms_sent_at=now`. Also the needs-staff PLACEHOLDER lead (`pipeline.ensure_staff_lead` / `tools.placeholder_row`): `full_name='Unknown texter ***1234'`, `queue_status='manual_follow_up'`, `lead_outcome='manual'`, `metadata={source:'sms_agent', placeholder:true, sms_needs_staff}` — never called (not in `fetch_call_candidates` groups) |
+| `leads.find_leads_by_phones(phone_variants, limit=10, columns=COLS_CALLER_LOOKUP)` | new optional `columns` |
+| `call_logs.fetch_recent_for_lead(lead_id, limit=3) -> list[dict]` | newest first: `created_at, outcome, summary (= notes), ended_reason (= call_status)` |
+| `appointments.fetch_past_by_phones(phone_variants, today, limit=5) -> list[dict]` | past visits, newest first, cancelled/rescheduled left out |
 
 ## calendar (`app.db.calendar`, re-exported by `app.services.calendar_store`)
 Same names/signatures as calendar_store today: `appointment_key`, `get_clinics`, `get_clinicians`, `get_visit_types`,

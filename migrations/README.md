@@ -14,6 +14,7 @@ Every file is idempotent, so running it twice is safe.
 | `006_indexes.sql` | **AWS Postgres only** (safe anywhere). Missing indexes: appointments(patient_phone, appointment_date), appointments(rescheduled_from_id), notification_log lookups |
 | `007_staff_users.sql` | **AWS Postgres only.** `staff_users` (dashboard login, bcrypt hash) — replaces Supabase auth.users; filled by `ops/db/export_staff.py` |
 | `008_roles.sql` | **AWS Postgres only.** `app_rw` least-privilege login role; password from env `APP_RW_PASSWORD` (psql). Order + scripts: `ops/db/README.md` |
+| `011_sms_agent.sql` | **Not applied yet.** Two-way SMS agent: `sms_conversations.status` + `meta`, unique `twilio_sid`; new `sms_threads` (opt-out, needs-staff, summary, debounce). Backend works without it (texts stored, no agent replies) |
 | `rls_enable.sql` | **Not applied yet — separate user step.** Enables RLS on every public table + `authenticated` full-access policy; anon loses access. Needs `SUPABASE_SERVICE_ROLE_KEY` in the backend `.env` first (read the header) |
 
 ## How to apply

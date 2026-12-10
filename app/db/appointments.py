@@ -5,7 +5,7 @@ from __future__ import annotations
 from app.core.config import SUPABASE_PRACTICE_ID
 from app.core.logger import logger
 from app.db import core
-from app.db.core import DBError, eq, gte, in_, is_null, not_null, or_
+from app.db.core import DBError, eq, gte, in_, is_null, lt, neq, not_null, or_
 
 T = "appointments"
 
@@ -217,3 +217,17 @@ async def set_reminder_flag(appt_id: str, kind: str, value: bool, updated_at: st
     except DBError as e:
         logger.warning("reminder flag update failed id=%s: %s", appt_id, e)
         return False
+
+
+async def fetch_past_by_phones(phone_variants: list[str], today_yyyy_mm_dd: str, limit: int = 5) -> list[dict]:
+    """Past visits (before today) for these phone formats, newest first; cancelled/rescheduled rows left out.
+    Columns COLS_CALLER_LOOKUP. [] on error."""
+    if not phone_variants:
+        return []
+    try:
+        return await core.select(T, [in_("patient_phone", phone_variants), lt("appointment_date", today_yyyy_mm_dd),
+                                     neq("status", "cancelled"), neq("status", "rescheduled"), _PRACTICE],
+                                 COLS_CALLER_LOOKUP, order="appointment_date.desc,appointment_time.desc", limit=limit)
+    except DBError as e:
+        logger.warning("db appointments fetch_past_by_phones failed: %s", e)
+        return []

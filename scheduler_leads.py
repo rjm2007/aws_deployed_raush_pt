@@ -31,6 +31,7 @@ from app.core.http import get_client  # noqa: E402
 from app.core.logger import mask_phone, scrub, setup_file_logger  # noqa: E402
 from app.db import backend_name, check_server_key  # noqa: E402
 from app.db import leads as db_leads  # noqa: E402
+from app.db import sms as db_sms  # noqa: E402
 from app.utils.names import clean_person_name  # noqa: E402
 
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -73,6 +74,14 @@ SMS_TO_CALL_DELAY_MINUTES = int(os.getenv("LEADS_SMS_TO_CALL_DELAY_MINUTES", "10
 # Leave brand-new leads alone this long so scheduler_leads_sms can send the intro text first
 # (it moves them to message_sent). After this, a still-"new" lead is called anyway (SMS off/failed).
 NEW_LEAD_SMS_GRACE_SECONDS = int(os.getenv("LEADS_NEW_LEAD_SMS_GRACE_SECONDS", "60"))
+
+
+# SMS agent: a lead who texted us in the last N minutes is NOT called this round (texting with Elliot).
+# Calls resume once they go quiet. 0 = off. DB error / old app.db without the function = old behavior.
+try:
+    SMS_PAUSE_CALL_MINUTES = max(0, int(os.getenv("SMS_PAUSE_CALL_MINUTES", "30")))
+except ValueError:
+    SMS_PAUSE_CALL_MINUTES = 30
 
 
 logger = setup_file_logger("scheduler_leads", "scheduler_leads.log", stream=True)
@@ -185,6 +194,36 @@ def pick_leads(groups: dict[str, list[dict]], now: datetime) -> list[dict]:
     return leads
 
 
+async def drop_recent_texters(leads: list[dict], now: datetime) -> list[dict]:
+    """Remove leads whose phone sent an inbound text within SMS_PAUSE_CALL_MINUTES (one batched query).
+    Never fails the run: missing db_sms.recent_inbound_phones, None (DB error) or any exception -> leads unchanged."""
+    if not leads or SMS_PAUSE_CALL_MINUTES <= 0:
+        return leads
+    fn = getattr(db_sms, "recent_inbound_phones", None)
+    if fn is None:
+        return leads
+    phones = sorted({p for p in (format_phone(l.get("phone") or "") for l in leads) if p})
+    if not phones:
+        return leads
+    since = (now - timedelta(minutes=SMS_PAUSE_CALL_MINUTES)).isoformat()
+    try:
+        recent = await fn(phones, since)
+    except Exception as e:
+        logger.warning("sms pause check failed (%s) -> calling as before", type(e).__name__)
+        return leads
+    if not recent:
+        return leads
+    texted = {format_phone(str(p)) for p in recent} - {None}
+    kept: list[dict] = []
+    for l in leads:
+        if format_phone(l.get("phone") or "") in texted:
+            logger.info("lead_id=%s call paused (inbound text in last %smin) phone=%s",
+                        l.get("id"), SMS_PAUSE_CALL_MINUTES, mask_phone(l.get("phone")))
+        else:
+            kept.append(l)
+    return kept
+
+
 def _append_note(existing: str | None, note: str) -> str:
     return f"{existing}\n{note}" if (existing or "").strip() else note
 
@@ -214,6 +253,7 @@ async def job_call_new_leads():
 
     groups = await db_leads.fetch_call_candidates(BATCH_SIZE, now_utc())
     leads = pick_leads(groups, now_utc())
+    leads = await drop_recent_texters(leads, now_utc())
 
     if not leads:
         logger.info("No leads to call; done.")

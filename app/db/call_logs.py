@@ -93,3 +93,18 @@ async def fill_transcript(row_id: str, data: dict) -> bool:
         logger.error("[db] call_logs fill_transcript failed id=%s: %s", row_id, e)
         return False
     return len(rows) == 1
+
+
+async def fetch_recent_for_lead(lead_id: str, limit: int = 3) -> list[dict]:
+    """Newest call_logs for one lead (SMS agent context), newest first:
+    [{created_at, outcome, summary (= notes), ended_reason (= call_status)}]. [] on error."""
+    if not lead_id:
+        return []
+    try:
+        rows = await core.select(T, [eq("lead_id", lead_id)], "created_at,outcome,notes,call_status",
+                                 order="created_at.desc", limit=limit)
+    except DBError as e:
+        logger.warning("[db] call_logs fetch_recent_for_lead failed lead=%s: %s", lead_id, e)
+        return []
+    return [{"created_at": r.get("created_at"), "outcome": r.get("outcome"), "summary": r.get("notes"),
+             "ended_reason": r.get("call_status")} for r in rows]

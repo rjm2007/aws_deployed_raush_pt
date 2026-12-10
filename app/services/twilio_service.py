@@ -1,10 +1,17 @@
 import base64
 import re
+import uuid
+from contextvars import ContextVar
 from typing import Optional
 
 from app.core.config import TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
 from app.core.http import get_client
 from app.utils.log_safe import mask_phone
+
+# SMS agent record switch (default off). When True in the current context (set by app/sms_agent when
+# SMS_SEND_MODE=record), twilio_send_sms records instead of sending: no HTTP, returns (True, "REC-<uuid>", None).
+# Voice/booking paths never set it, so their sends are unchanged.
+SMS_RECORD_CTX: ContextVar[bool] = ContextVar("SMS_RECORD_CTX", default=False)
 
 
 def _format_phone_e164(phone: str | None) -> str | None:
@@ -35,6 +42,9 @@ async def twilio_send_sms(to_phone: str | None, body: str) -> tuple[bool, Option
     Sends an SMS via Twilio REST API.
     Returns: (ok, sid, error_message)
     """
+    if SMS_RECORD_CTX.get():
+        return True, f"REC-{uuid.uuid4().hex}", None
+
     if not TWILIO_ACCOUNT_SID or not TWILIO_AUTH_TOKEN or not TWILIO_FROM_NUMBER:
         return False, None, "Twilio is not configured (missing TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_FROM_NUMBER)."
 
