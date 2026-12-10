@@ -137,7 +137,7 @@ services:
 
   # CRM dashboard + lead form (Next.js standalone, frontend repo rjm2007/Rausch_Form).
   # Built here from ~/rausch_form (DASHBOARD_SRC overrides the path).
-  # Only the two variables it needs are passed (not the whole backend .env).
+  # Only the variables it needs are passed (not the whole backend .env).
   dashboard:
     build: ${DASHBOARD_SRC:-../rausch_form}
     image: rausch-dashboard:latest
@@ -154,6 +154,10 @@ services:
       NEXT_TELEMETRY_DISABLED: "1"
       DATABASE_URL: ${DASHBOARD_DATABASE_URL:-${DATABASE_URL:-}}
       AUTH_SECRET: ${AUTH_SECRET:-}
+      # SMS agent test chat (Administration -> SMS agent test): same key as the api's SMS_TEST_KEY;
+      # empty = feature off. The dashboard calls the api over the compose network.
+      SMS_TEST_KEY: ${SMS_TEST_KEY:-}
+      SMS_TEST_BACKEND_URL: ${SMS_TEST_BACKEND_URL:-http://api:8000}
       TZ: UTC
     expose:
       - "3000"

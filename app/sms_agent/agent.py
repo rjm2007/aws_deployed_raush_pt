@@ -452,8 +452,12 @@ async def _chat_retry(llm: LLM, *, messages, tools, deadline: float, rid: str) -
 
 
 async def run_agent(phone: str, new_msgs: list[dict], *, rid: str, llm: LLM | None = None,
-                    now_utc: datetime | None = None) -> AgentResult:
+                    now_utc: datetime | None = None, ctx: "ctxmod.Ctx | None" = None,
+                    tool_dispatch=None) -> AgentResult:
+    """ctx / tool_dispatch: used only by the dashboard test chat (app/sms_agent/sandbox.py) to pass a made-up
+    CONTEXT and pretend writes. None (the pipeline) = build_context from the DB + the real tools.dispatch."""
     res = AgentResult()
+    prebuilt, ctx = ctx, None
     now_utc = now_utc or datetime.now(timezone.utc)
     llm = llm or get_llm()
     if llm is None:
@@ -461,7 +465,7 @@ async def run_agent(phone: str, new_msgs: list[dict], *, rid: str, llm: LLM | No
         return res
     ctx = None
     try:
-        ctx = await ctxmod.build_context(phone, rid, now_utc)
+        ctx = prebuilt if prebuilt is not None else await ctxmod.build_context(phone, rid, now_utc)
         new_ids = {m.get("id") for m in new_msgs if m.get("id")}
         if new_ids:
             ctx.recent = [m for m in ctx.recent if m.get("id") not in new_ids]
@@ -505,7 +509,7 @@ async def run_agent(phone: str, new_msgs: list[dict], *, rid: str, llm: LLM | No
                     res.tools.append(name + ":blocked")
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": SAME_RUN_CONFIRM_TEXT})
                     continue
-                tout = await toolmod.dispatch(name, cargs, ctx, rid)
+                tout = await (tool_dispatch or toolmod.dispatch)(name, cargs, ctx, rid)
                 res.tools.append(name)
                 res.side_effects = res.side_effects or tout.side_effect
                 if tout.needs_staff:

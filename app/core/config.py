@@ -244,3 +244,6 @@ SMS_AGENT_MODEL         = (os.getenv("SMS_AGENT_MODEL") or "gpt-5.6-luna").strip
 SMS_SUMMARY_MODEL       = (os.getenv("SMS_SUMMARY_MODEL") or "gpt-5.6-luna").strip()
 OPENAI_API_KEY          = (os.getenv("OPENAI_API_KEY") or "").strip()   # from the client later; empty = no AI
 SMS_PAUSE_CALL_MINUTES  = _env_int("SMS_PAUSE_CALL_MINUTES", 30)  # schedulers read os.getenv directly
+# Dashboard "SMS agent test" chat (sandbox, app/api/sms_test_chat.py): the dashboard proxy sends this in header
+# X-SMS-Test-Key. Empty (default) = the route answers 404 (feature off). Shorter than 16 chars = also off.
+SMS_TEST_KEY            = (os.getenv("SMS_TEST_KEY") or "").strip()

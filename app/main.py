@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 
-from app.api import availability, appointments, booking_v2, booking_v2_inbound, faq, leads, sms_inbound, system
+from app.api import availability, appointments, booking_v2, booking_v2_inbound, faq, leads, sms_inbound, sms_test_chat, system
 from app.core.http import close_clients
 from app.core.logger import logger
 from app.db import check_server_key, close_db, init_db
@@ -74,3 +74,4 @@ app.include_router(system.router,        prefix="/api/v1")
 app.include_router(booking_v2.router,    prefix="/api/v1")
 app.include_router(booking_v2_inbound.router, prefix="/api/v1")
 app.include_router(sms_inbound.router,   prefix="/api/v1")
+app.include_router(sms_test_chat.router, prefix="/api/v1")   # dashboard SMS test chat (sandbox; 404 unless SMS_TEST_KEY)
