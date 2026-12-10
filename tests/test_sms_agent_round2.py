@@ -254,6 +254,8 @@ def test_confirmed_in_new_run_allowed(ctx, tools_fake):
     """The yes arrives as a new text = a new run: confirmed=true goes through (the v2 gate checks the pair)."""
     llm = FakeLLM([call("create_appointment_v2", **ARGS, confirmed="true"),
                    say("You're booked for Tuesday, December 15 at 3:00 PM. Anything else?")])
+    ctx.recent = [{"id": "o1", "direction": "outbound", "created_at": "2026-12-09T17:59:00+00:00",   # fix round 2
+                   "message": "I can book Tuesday, December 15 at 3:00 PM. Shall I book it?"}]
     res = run(A.run_agent(PHONE, [dict(MSG[0], message="yes")], rid="t", llm=llm, now_utc=NOW))
     assert res.side_effects and res.reply.startswith("You're booked")
 
@@ -420,7 +422,7 @@ def test_booked_under_other_name_flags_staff(fake):
 def test_booked_patient_without_leads_no_flag(fake):
     args = {"name": "Test Inboundmp", "location": "Dana Point", "service": "Physical Therapy",
             "visit_type": "evaluation", "clinician_id": 3200, "date": "2026-11-10", "time": "09:00"}
-    ctx = _ctx(phone=CALLER, past_count=1)     # patient with only past visits, no lead
+    ctx = _ctx(phone=CALLER, upcoming=[{"tebra_appointment_id": "UP1", "patient_name": "Test Inboundmp", "date": "2026-11-20", "time": "10:00"}])     # patient with an upcoming visit, no lead (H7: past-only must save)
     run(T.dispatch("create_appointment_v2", args, ctx, "t"))
     out = run(T.dispatch("create_appointment_v2", {**args, "confirmed": True}, ctx, "t"))
     assert out.text.startswith("BOOKED") and out.needs_staff is None

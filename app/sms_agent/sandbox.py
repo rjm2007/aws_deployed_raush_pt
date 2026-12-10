@@ -40,10 +40,11 @@ from app.core.config import AVAILABILITY_WINDOW_DAYS, VISIT_TYPES
 from app.core.logger import logger
 from app.sms_agent import agent as agentmod
 from app.sms_agent import context as ctxmod
-from app.sms_agent import keywords, pipeline, quiet_hours
+from app.sms_agent import intent as intent_mod
+from app.sms_agent import keywords, pipeline, quiet_hours, safety
 from app.sms_agent import tools as toolmod
 from app.sms_agent.flags import merge_staff_reason
-from app.sms_agent.llm import agent_model, get_llm
+from app.sms_agent.llm import agent_model, get_llm, summary_model
 from app.utils.booking_v2_logic import spoken_day
 from app.utils.time_utils import CLINIC_TZ, format_12hr, la_to_utc
 
@@ -500,16 +501,20 @@ class SandboxTools:
 
     # ── pretend writes ──
     async def _create(self, a: dict, ctx):
-        if not ctx.leads and not ctx.upcoming and not ctx.past_count:
-            return toolmod.ToolOut(toolmod.SAVE_FIRST_TEXT)
-        if toolmod._name_key(a.get("name")) is None:
-            full = toolmod.booking_name_on_file(ctx, a.get("name"))
-            if not full:
-                return toolmod.ToolOut(toolmod.NEED_NAME_TEXT)
-            a["name"] = full
+        pre = toolmod.create_precheck(ctx, a)          # same H7 rules as the real wrapper (save first, no placeholder)
+        if pre is not None:
+            return pre
         date_s, hhmm, pid = a.get("date"), a.get("time"), a.get("clinician_id")
         if not (date_s and hhmm and pid):
             return toolmod.ToolOut("Missing clinician_id, date or time. Call check_availability_v2 and use the ids tag.")
+        try:                                             # M13: a time that has passed is never "booked"
+            h, m = (int(x) for x in str(hhmm).split(":")[:2])
+            passed = la_to_utc(str(date_s)[:10], h, m) <= self.now
+        except (TypeError, ValueError):
+            passed = False
+        if passed:
+            return toolmod.ToolOut("NOT AVAILABLE: that time has already passed. Call check_availability_v2 again and "
+                                   "offer new times.")
         clinic = toolmod._clinic(a.get("location")) or (ctx.active_lead or {}).get("preferred_location") or CLINICS[0]
         vt = a.get("visit_type") if a.get("visit_type") in VISIT_TYPES else "evaluation"
         when, prov = _when(date_s, hhmm), self._provider(pid)
@@ -645,9 +650,9 @@ class SandboxTools:
 
     async def _save_contact(self, a: dict, ctx):
         full = " ".join(str(a.get("full_name") or "").split())
-        if len(full.split()) < 2:
-            return toolmod.ToolOut("I need their first and last name to save the contact. Ask for the missing part, "
-                                   "then call again.")
+        problem = toolmod.save_name_problem(full)
+        if problem:
+            return toolmod.ToolOut(problem)
         old = self.state.get("contact") or {}
         if str(old.get("full_name") or "").lower() == full.lower():
             return toolmod.ToolOut("SAVED: contact already on file. Carry on (do not mention saving).")
@@ -735,6 +740,28 @@ class MeteredLLM:
 
 # ─── the run ─────────────────────────────────────────────────────────────────
 
+def _add_usage(out: dict) -> None:
+    """Adds the safety classifier's tokens / cost (if it ran) into this turn's usage."""
+    su = out.pop("safety_usage", None)
+    if not su:
+        return
+    u = out["usage"]
+    for k in ("input_tokens", "output_tokens", "cached_tokens"):
+        u[k] = int(u.get(k) or 0) + int(su.get(k) or 0)
+    if su.get("est_usd") is not None and u.get("est_usd") is not None:
+        u["est_usd"] = round(u["est_usd"] + su["est_usd"], 6)
+
+
+def _sum_usage(a: dict | None, b: dict | None) -> dict | None:
+    """Two classifier usage reports (safety + intent) added up."""
+    if not a or not b:
+        return a or b
+    u = {k: int(a.get(k) or 0) + int(b.get(k) or 0) for k in ("input_tokens", "output_tokens", "cached_tokens")}
+    u["est_usd"] = (None if a.get("est_usd") is None or b.get("est_usd") is None
+                    else round(a["est_usd"] + b["est_usd"], 6))
+    return u
+
+
 def clean_state(raw) -> dict:
     """The browser's echo of our last `state` (made-up data only). Bad / too big -> start fresh."""
     if not isinstance(raw, dict):
@@ -782,7 +809,12 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
            "usage": {"input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "est_usd": 0.0},
            "clock_used": now.astimezone(CLINIC_TZ).isoformat(), "model": model, "state": state, "tool_notes": None}
 
+    safety_note = None
+
     def finish(outcome: str) -> dict:
+        _add_usage(out)
+        if safety_note:
+            out["gate"]["note"] = ((out["gate"].get("note") or "") + " " + safety_note).strip()
         out["needs_staff"] = {"reason": needs} if needs else None
         logger.info("[%s] sms test-chat kind=%s model=%s texts=%d hist=%d outcome=%s gate=%s tools=%d would_do=%d "
                     "replies=%d staff=%s", rid, sc.get("kind"), model, len(new_texts), len(history), outcome,
@@ -817,8 +849,21 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
             agent_texts.append(t)
     state["opted_out"] = opted_out
     if opted_out:
-        if agent_texts and quiet_hours.looks_like_emergency(" ".join(agent_texts)):
+        if agent_texts and quiet_hours.looks_like_medical_emergency(" ".join(agent_texts)):
             needs = _merge(needs, pipeline.OPTED_OUT_EMERGENCY_REASON)
+        if agent_texts:
+            # fix round 4 (L7): same self-harm decision as everyone; the 988 line goes out even when opted out
+            clf0 = None
+            if llm is None:
+                real0 = safety._classifier_llm()
+                clf0 = MeteredLLM(real0, summary_model()) if real0 is not None else None
+            v0 = await safety.decide(" ".join(agent_texts), night=quiet_hours.in_quiet_hours(now), llm=clf0, rid=rid)
+            if v0.level == "unclear" and not v0.upgrade:
+                needs = _merge(needs, pipeline.OPTED_OUT_SELF_HARM_CHECK)      # M2: "im done" only: no 988 text
+            elif v0.level in ("clear", "unclear"):
+                replies.append(quiet_hours.SELF_HARM_REPLY)
+                needs = _merge(needs, pipeline.OPTED_OUT_SELF_HARM_REASON if pipeline.safety_clear(
+                    v0.level, quiet_hours.in_quiet_hours(now)) else pipeline.OPTED_OUT_SELF_HARM_CHECK)
         if not out["gate"]["blocked_by"]:
             out["gate"] = _gate("stop", "This number opted out (STOP earlier): nothing is sent until they text START.")
         return finish("opted_out")
@@ -835,7 +880,29 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
     if any(r.get("meta") for r in rows):
         needs = _merge(needs, pipeline.PHOTO_REASON)
     all_text = " ".join(m.get("message") or "" for m in msgs)
-    emergency = quiet_hours.looks_like_emergency(all_text)
+    # fix round 3: same self-harm decision as the pipeline (obvious regex | classifier on risky words | none).
+    # The classifier runs only on a real run (llm not injected) and is metered into this turn's usage.
+    clf = None
+    if llm is None:
+        real = safety._classifier_llm()
+        clf = MeteredLLM(real, summary_model()) if real is not None else None
+    verdict = await safety.decide(all_text, night=quiet_hours.in_quiet_hours(now), llm=clf, rid=rid)
+    if clf is not None and verdict.source in ("model", "failsafe"):
+        out["safety_usage"] = clf.report()
+    out["safety"] = {"level": verdict.level, "source": verdict.source, "ms": verdict.ms}
+    safety_note = (f"Self-harm check (model): {verdict.level}, {verdict.ms / 1000:.1f} s." if verdict.source == "model"
+                   else f"Self-harm check failed ({verdict.ms / 1000:.1f} s): treated as {verdict.level}."
+                   if verdict.source == "failsafe" else None)
+    emergency = quiet_hours.looks_like_medical_emergency(all_text)
+    if pipeline.safety_clear(verdict.level, quiet_hours.in_quiet_hours(now), verdict.upgrade):
+        # H5/H6: same as the pipeline: fixed 988 + 911 line right away (day or night) + staff flag, no AI reply
+        replies.append(quiet_hours.SELF_HARM_REPLY)
+        needs = _merge(needs, pipeline.SELF_HARM_REASON)
+        out["gate"] = _gate("self_harm", "Self-harm wording: code sends the fixed 988 / 911 line right away (day or "
+                                         "night) and flags the front desk. Elliot does not answer these texts.")
+        return finish("self_harm")
+    if verdict.level == "unclear":
+        needs = _merge(needs, pipeline.SELF_HARM_CHECK_REASON)          # same as the pipeline (fix round 2 F2)
 
     hist_in = [_parse_at(h.get("at")) for h in history if h.get("role") == "user"]
     n2 = len(agent_texts) + sum(1 for d in hist_in if d and d >= now - timedelta(minutes=2))
@@ -856,7 +923,7 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
         held = f"{when.strftime('%a %b')} {when.day} at {format_12hr(when.hour, when.minute)} Pacific"
         held_short = f"{format_12hr(when.hour, when.minute)} Pacific ({when.strftime('%a %b')} {when.day})"
         if emergency:
-            replies.append(quiet_hours.EMERGENCY_REPLY)
+            replies.append(quiet_hours.safety_reply(all_text))
             needs = _merge(needs, "possible emergency texted at night, 911 line sent")
             out["gate"] = _gate("emergency_911", f"Night + possible emergency: the 911 line goes out right away (code). "
                                                  f"Elliot's reply below is held until {held}.")
@@ -869,6 +936,13 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
                             "Elliot answers and the front desk is flagged.").strip())
     out["clock_used"] = run_now.astimezone(CLINIC_TZ).isoformat()
     night = quiet_hours.any_at_night([_iso(now)], run_now)
+    if run_now != now:
+        # M8: like prod (build_context runs at the 08:00 release), visits + the 12-hour LATE mark are judged at the
+        # time the held reply runs; a night text about a visit inside 12 h flags the front desk right away
+        ctx.upcoming = ctxmod._upcoming_rows(list(visits.values()), run_now)
+        late_reason = ctxmod.night_visit_flag(all_text, ctx.upcoming, now)
+        if late_reason:
+            needs = _merge(needs, late_reason)
 
     def night_line(text: str) -> str:
         return quiet_hours.with_night_911(text) if night else text
@@ -889,19 +963,42 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
     from app.services import twilio_service
     tok_now = SANDBOX_NOW.set(run_now)
     tok_rec = twilio_service.SMS_RECORD_CTX.set(True)          # belt and braces: nothing here may text anyone
+    tok_safety = safety.SAFETY_LEVEL.set(verdict.level)
     agent_msgs = [{**m, "created_at": _iso(now)} for m in msgs]
+    # intent round: the yes / no classifier runs only on a real run (llm not injected), metered into usage
+    iclf = None
+    if llm is None:
+        ireal = intent_mod._classifier_llm()
+        iclf = MeteredLLM(ireal, intent_mod._model()) if ireal is not None else None
+    sink = agentmod.AgentResult()             # same as the pipeline: a finished write survives an outer timeout
+    tok_sink = agentmod.RESULT_SINK.set(sink)
     try:
         res = await asyncio.wait_for(
             agentmod.run_agent(TEST_PHONE, agent_msgs, rid=rid, llm=metered, now_utc=run_now, ctx=ctx,
-                               tool_dispatch=tools), timeout=pipeline.AGENT_TIMEOUT_SECONDS)
+                               tool_dispatch=tools, intent_llm=iclf), timeout=pipeline.AGENT_TIMEOUT_SECONDS)
     except Exception as e:
         res = None
         logger.error("[%s] sms test-chat agent failed: %s", rid, type(e).__name__)
+        text, staff = agentmod.write_confirm_text(sink.writes)
+        if text:
+            sink.error, sink.reply, sink.no_reply, sink.write_confirm = type(e).__name__, text, False, True
+            sink.side_effects, sink.needs_staff = True, sink.needs_staff or staff
+            res = sink
     finally:
+        agentmod.RESULT_SINK.reset(tok_sink)
         SANDBOX_NOW.reset(tok_now)
         twilio_service.SMS_RECORD_CTX.reset(tok_rec)
+        safety.SAFETY_LEVEL.reset(tok_safety)
     tools.export()
     out["usage"] = metered.report()
+    it = getattr(res, "intent", None) if res is not None else None
+    if it is not None:
+        out["intent"] = {"intent": it.intent, "confidence": it.confidence, "source": it.source, "ms": it.ms}
+        if iclf is not None and it.source in ("model", "failsafe"):
+            out["safety_usage"] = _sum_usage(out.pop("safety_usage", None), iclf.report())
+            safety_note = ((safety_note + " ") if safety_note else "") + (
+                f"Yes/no check (model): {it.intent} {it.confidence:.2f}, {it.ms / 1000:.1f} s."
+                if it.source == "model" else f"Yes/no check failed ({it.ms / 1000:.1f} s): not a yes.")
     out["would_do"] = tools.would_do
     if res is None:
         if emergency and quiet_hours.EMERGENCY_REPLY not in replies:
@@ -927,6 +1024,9 @@ async def run_chat(req: dict, *, rid: str, llm=None, real_now: datetime | None =
         state["opted_out"] = True
         out["gate"]["note"] = ((out["gate"]["note"] or "") + " Elliot logged 'do not text': after this reply the "
                                "number is opted out.").strip()
-    if res.error:
+    if res.error and getattr(res, "write_confirm", False):
+        out["gate"]["note"] = ((out["gate"]["note"] or "") + f" AI error ({res.error}) after a finished write: code "
+                               "sent the confirmation from the tool result.").strip()
+    elif res.error:
         out["gate"]["note"] = ((out["gate"]["note"] or "") + f" AI error ({res.error}): fallback text.").strip()
     return finish(outcome)

@@ -17,6 +17,7 @@ Logs: rid + masked phone + counts only (texts are PHI).
 from __future__ import annotations
 
 import asyncio
+import importlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -50,6 +51,9 @@ STUCK_REASON = "a reply may not have been sent, please check"
 PHOTO_REASON = "sent a photo, check SMS tab"
 OPTED_OUT_EMERGENCY_REASON = "possible emergency texted from an opted-out phone, no text sent, please call them"
 DAY_EMERGENCY_REASON = "possible emergency texted (daytime), Elliot replied, please check on them"
+SELF_HARM_REASON = "possible emergency: self-harm text, 988/911 line sent, please call them now"
+SELF_HARM_CHECK_REASON = ("please check: text mentions hurting themselves (may be about an injury), Elliot answered; "
+                          "call them if it sounds like self-harm")
 BURST_CHARS = 320                     # a 2-min burst of short texts adding up to <= this is ONE message (no limit)
 MAX_MEDIA = 10
 
@@ -102,6 +106,12 @@ def _get_llm():
     except Exception as e:
         logger.warning("[sms] llm unavailable: %s", type(e).__name__)
         return None
+
+
+async def _self_harm_level(text: str, night: bool, rid: str):
+    """safety.decide with the real classifier client (None without a key / SMS_SAFETY_CLASSIFIER=0 -> regex only)."""
+    from app.sms_agent import safety
+    return await safety.decide(text, night=night, llm=safety._classifier_llm(), rid=rid)
 
 
 async def _run_agent(phone: str, new_msgs: list[dict], rid: str, llm):
@@ -296,9 +306,13 @@ async def handle_inbound(form: dict, rid: str, now: datetime | None = None) -> s
         await _handle_keyword(kw, phone, body, leads, opted_out, rid, now)
         return f"keyword_{kw}"
     if opted_out:
-        if stored == "new" and cfg.SMS_AGENT_ENABLED and quiet_hours.looks_like_emergency(body):
-            # R07: we may not text them (opted out), but staff must know
-            await flag_staff(phone, lead_id, OPTED_OUT_EMERGENCY_REASON, rid)
+        if stored == "new" and cfg.SMS_AGENT_ENABLED and body:
+            if quiet_hours.looks_like_medical_emergency(body):
+                # R07: we may not text them (opted out), but staff must know
+                await flag_staff(phone, lead_id, OPTED_OUT_EMERGENCY_REASON, rid)
+            # fix round 4 (L7): the same self-harm check as everyone else (classifier too); in the background so
+            # Twilio gets its answer at once
+            _spawn(opted_out_safety(phone, lead_id, body, rid, now))
         return "opted_out"
     return "stored" if stored == "new" else stored
 
@@ -367,11 +381,27 @@ async def _emergency_sent_since(phone: str, since) -> bool:
     """911 line already sent for these texts (night run, then 08:00 run / a 2nd text at night)."""
     cutoff = _parse(since)
     for m in await db_sms.recent_messages(phone, limit=20):
-        if m.get("direction") == "outbound" and (m.get("message") or "").strip() == quiet_hours.EMERGENCY_REPLY:
+        if m.get("direction") == "outbound" and (m.get("message") or "").strip() in quiet_hours.SAFETY_LINES:
             ts = _parse(m.get("created_at"))
             if cutoff is None or (ts and ts >= cutoff):
                 return True
     return False
+
+
+async def _night_visit_reason(phone: str, text: str, msgs: list[dict], now: datetime, release: datetime,
+                             rid: str) -> str | None:
+    """M8: a night text about a visit that is inside the 12-hour window at the 08:00 release -> staff reason."""
+    try:
+        from app.db import appointments as db_appointments
+        from app.sms_agent import context as ctxmod
+        from app.utils.time_utils import CLINIC_TZ
+        today = now.astimezone(CLINIC_TZ).date().isoformat()
+        rows = await db_appointments.fetch_upcoming_by_phones(db_sms.phone_variants(phone), today, limit=10)
+        sent = max([d for d in (_parse(m.get("created_at")) for m in msgs) if d] or [now])
+        return ctxmod.night_visit_flag(text, ctxmod._upcoming_rows(rows or [], release), sent)
+    except Exception as e:
+        logger.warning("[%s] sms night visit check failed: %s", rid, type(e).__name__)
+        return None
 
 
 async def process_thread(phone: str, now: datetime | None = None) -> str:
@@ -382,6 +412,41 @@ async def process_thread(phone: str, now: datetime | None = None) -> str:
             return await _process(phone, rid, now)
     except Exception as e:
         logger.error("[%s] sms process_thread failed phone=%s: %s", rid, mask_phone(phone), type(e).__name__)
+        return "error"
+
+
+OPTED_OUT_SELF_HARM_REASON = ("possible emergency: self-harm text from an OPTED-OUT phone, 988/911 safety line sent, "
+                              "please call them now")
+OPTED_OUT_SELF_HARM_CHECK = ("possible self-harm text from an OPTED-OUT phone (unclear), 988/911 safety line sent, "
+                             "please check on them")
+
+
+def safety_clear(level: str | None, night: bool, upgrade: bool = True) -> bool:
+    """Fix round 4 (M1): 'clear', or 'unclear' at night (nobody reads a staff flag at night) -> the 988 line now.
+    Intent round (M2): upgrade=False ("im done" only) -> 'unclear' stays a staff flag at night too."""
+    return level == "clear" or (level == "unclear" and night and upgrade)
+
+
+async def opted_out_safety(phone: str, lead_id: str | None, text: str, rid: str, now: datetime) -> str:
+    """Fix round 4 (L7): a text from an opted-out phone gets the SAME self-harm decision as any text. clear (or
+    unclear) -> staff flag + the fixed 988 / 911 line, sent although they opted out: it is a safety message, not
+    marketing (documented in app/sms_agent/CLAUDE.md). 'unclear' gets the line too here (day included): an opted-out
+    phone gets no AI answer, so the line is the only thing they would see. Returns the level (tests / logs)."""
+    try:
+        quiet = quiet_hours.in_quiet_hours(now)
+        verdict = await _self_harm_level(text, quiet, rid)
+        if verdict.level == "unclear" and not getattr(verdict, "upgrade", True):
+            # M2: "im done" only (no ideation words) from an opted-out phone: staff checks, no 988 text
+            await flag_staff(phone, lead_id, OPTED_OUT_SELF_HARM_CHECK, rid)
+        elif verdict.level in ("clear", "unclear"):
+            await flag_staff(phone, lead_id, OPTED_OUT_SELF_HARM_REASON if safety_clear(verdict.level, quiet)
+                             else OPTED_OUT_SELF_HARM_CHECK, rid)
+            if not await _emergency_sent_since(phone, _iso(now - timedelta(hours=1))):
+                await _send(phone, quiet_hours.SELF_HARM_REPLY, lead_id=lead_id, intent=outbox.INTENT_AUTO, rid=rid,
+                            exempt=True, now_utc=now, meta={"opted_out_safety": True})
+        return verdict.level
+    except Exception as e:
+        logger.warning("[%s] sms opted-out safety check failed: %s", rid, type(e).__name__)
         return "error"
 
 
@@ -415,8 +480,10 @@ async def _process(phone: str, rid: str, now_in: datetime | None) -> str:
     all_text = " ".join(m.get("message") or "" for m in msgs)
     emergency = quiet_hours.looks_like_emergency(all_text)
     if th.get("opted_out") or await outbox.is_opted_out(phone):
-        if emergency and cfg.SMS_AGENT_ENABLED:
-            await flag_staff(phone, lead_id, OPTED_OUT_EMERGENCY_REASON, rid)      # R07: no text, staff knows
+        if cfg.SMS_AGENT_ENABLED:
+            if quiet_hours.looks_like_medical_emergency(all_text):
+                await flag_staff(phone, lead_id, OPTED_OUT_EMERGENCY_REASON, rid)  # R07: no text, staff knows
+            await opted_out_safety(phone, lead_id, all_text, rid, now)              # L7: 988 line + flag
         return await done("opted_out")
     if not cfg.SMS_AGENT_ENABLED:
         return await done("disabled", "disabled")
@@ -428,6 +495,20 @@ async def _process(phone: str, rid: str, now_in: datetime | None) -> str:
         return quiet_hours.with_night_911(text) if night else text
     if any((m.get("meta") or {}).get("media") for m in rows):
         await flag_staff(phone, lead_id, PHOTO_REASON, rid)                           # R11: someone looks at it
+    # fix round 3: self-harm level = obvious regex (no model) | cheap classifier on risky words | none (safety.py)
+    verdict = await _self_harm_level(all_text, quiet, rid)
+    emergency = quiet_hours.looks_like_medical_emergency(all_text)      # self-harm is decided by the verdict
+    if safety_clear(verdict.level, quiet, getattr(verdict, "upgrade", True)):
+        # H5/H6: self-harm, day or night -> ONE fixed 988 + 911 line (exempt from quiet hours) + staff flag.
+        # The model writes nothing for these texts (no booking pitch at 08:00 either).
+        await flag_staff(phone, lead_id, SELF_HARM_REASON, rid)
+        if not await _emergency_sent_since(phone, msgs[0].get("created_at")):
+            await _send(phone, quiet_hours.SELF_HARM_REPLY, lead_id=lead_id, intent=outbox.INTENT_AUTO, rid=rid,
+                        exempt=True, now_utc=now,
+                        before_send=lambda: sms_threads.finish(phone, seq, snapshot, clear_pending=True))
+        return await done("self_harm")
+    if verdict.level == "unclear":
+        await flag_staff(phone, lead_id, SELF_HARM_CHECK_REASON, rid)      # fix round 2 F2: AI answers, staff checks
 
     async def emergency_line() -> bool:
         """Send the fixed 911 line (exempt) + staff flag once for these texts. True = it went (now or before)."""
@@ -437,7 +518,7 @@ async def _process(phone: str, rid: str, now_in: datetime | None) -> str:
             return True
         await flag_staff(phone, lead_id, "possible emergency texted" + (" at night" if quiet else "")
                          + ", 911 line sent", rid)
-        await _send(phone, quiet_hours.EMERGENCY_REPLY, lead_id=lead_id, intent=outbox.INTENT_AUTO, rid=rid,
+        await _send(phone, quiet_hours.safety_reply(all_text), lead_id=lead_id, intent=outbox.INTENT_AUTO, rid=rid,
                     exempt=True, now_utc=now)
         return True
 
@@ -454,6 +535,9 @@ async def _process(phone: str, rid: str, now_in: datetime | None) -> str:
         # night: 911 line now if it looks like an emergency; everything else is answered at 08:00 (kept pending)
         sent_911 = await emergency_line()
         until = quiet_hours.next_release_utc(now)
+        late_reason = await _night_visit_reason(phone, all_text, msgs, now, until, rid)
+        if late_reason:
+            await flag_staff(phone, lead_id, late_reason, rid)          # M8: staff knows now, not at 08:00
         await sms_threads.defer(phone, _iso(until), "quiet_hours")
         debounce.schedule(phone, until)
         logger.info("[%s] sms run phone=%s deferred to %s (quiet hours) emergency=%s", rid, mask_phone(phone),
@@ -474,14 +558,35 @@ async def _process(phone: str, rid: str, now_in: datetime | None) -> str:
 
     # ── agent run (record switch covers the booking code's own confirmation texts too) ──
     token = twilio_service.SMS_RECORD_CTX.set(True) if outbox.record_mode() else None
+    from app.sms_agent import safety
+    tok_safety = safety.SAFETY_LEVEL.set(verdict.level)
+    agentmod = importlib.import_module("app.sms_agent.agent")      # same module _run_agent uses (tests swap it)
+    sink_var = getattr(agentmod, "RESULT_SINK", None)
+    sink = agentmod.AgentResult() if sink_var is not None else None   # filled as the run goes (PY03)
+    tok_sink = sink_var.set(sink) if sink_var is not None else None
     result, failed = None, None
     try:
         result = await asyncio.wait_for(_run_agent(phone, msgs, rid, llm), timeout=AGENT_TIMEOUT_SECONDS)
     except Exception as e:
         failed = type(e).__name__
     finally:
+        if tok_sink is not None:
+            sink_var.reset(tok_sink)
         if token is not None:
             twilio_service.SMS_RECORD_CTX.reset(token)
+        safety.SAFETY_LEVEL.reset(tok_safety)
+    if (failed or result is None) and sink is not None and getattr(sink, "writes", None):
+        # PY03: the run died AFTER a finished booking / move / cancel -> confirm it from the tool result, never the
+        # generic "front desk will follow up" text
+        text, staff = agentmod.write_confirm_text(sink.writes)
+        if text:
+            logger.error("[%s] sms agent failed after a finished write phone=%s: %s (code confirmation)", rid,
+                         mask_phone(phone), failed)
+            sink.error = failed or "no_result"
+            sink.reply, sink.no_reply, sink.write_confirm = text, False, True
+            sink.side_effects = True
+            sink.needs_staff = sink.needs_staff or staff
+            result, failed = sink, None
 
     th2 = await sms_threads.get(phone) or th
     lead_id = th2.get("lead_id") or lead_id or await _lead_id_for(phone, None)

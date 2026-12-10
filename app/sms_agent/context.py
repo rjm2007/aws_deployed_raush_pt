@@ -125,6 +125,36 @@ def _upcoming_rows(rows: list[dict], now_utc: datetime) -> list[dict]:
     return out
 
 
+# ─── M8: a night text about a visit inside the 12-hour window (decision Dec 10) ─────────────────────────
+# The 12-hour rule is judged when the reply / tool actually runs (08:00 for a held night text), the same moment the
+# real booking code checks it, in prod AND in the test chat. A night text that is about a visit already inside
+# 12 h at that time gets a staff flag right away (not at 08:00), saying when they texted.
+import re as _re
+
+_VISIT_CHANGE = _re.compile(r"\b(cancel\w*|resched\w*|move|moving|change|switch|push|can'?t (make|come|go)|cant (make|come|"
+                            r"go)|won'?t (make|be able)|not (coming|going to make|gonna make)|unable to (make|come)|"
+                            r"sick|ill|emergency came up|skip|running late|be late|late)\b", _re.IGNORECASE)
+
+
+def night_visit_flag(text: str | None, upcoming_at_release: list[dict], sent_utc: datetime) -> str | None:
+    """-> needs-staff reason or None. upcoming_at_release = _upcoming_rows(rows, release time) (its `late` flag is
+    judged at the 08:00 release). Pure (unit-tested)."""
+    if not text or not _VISIT_CHANGE.search(str(text).replace("’", "'")):
+        return None
+    late = [u for u in upcoming_at_release or [] if u.get("late")]
+    if not late:
+        return None
+    u = late[0]
+    hm = _hm(u.get("time"))
+    when = f"{_day(u['date'])} at {format_12hr(*hm)}" if hm else u.get("date")
+    sent = sent_utc.astimezone(CLINIC_TZ)
+    start = la_to_utc(u["date"], *hm) if hm else None
+    was_late = bool(start) and inb.is_late_change(start, sent_utc)
+    return (f"LATE CHANGE: night text about the {when} visit (within 12 h), texted {_day(sent.date().isoformat())} "
+            f"{format_12hr(sent.hour, sent.minute)}; reply held to 8 AM, please call them"
+            + ("" if was_late else " (it was more than 12 h away when they texted)"))
+
+
 def _distinct_first_names(names: list[str | None]) -> list[str]:
     out: list[str] = []
     for n in names:
@@ -251,6 +281,25 @@ def _notes_shown(recent: list[dict]) -> dict:
     return out
 
 
+OFFER_FRESH_MINUTES = 10
+
+
+def _offer_age(note: str, at, now_utc: datetime) -> str:
+    """M11: times offered < 10 min ago are booked straight away (the create call re-checks the slot itself);
+    older offers are checked again first."""
+    if "check_availability_v2 ids" not in str(note or ""):
+        return ""
+    try:
+        d = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return ""
+    d = d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    if (now_utc - d).total_seconds() <= OFFER_FRESH_MINUTES * 60:
+        return (" (offered under 10 min ago: if they pick one of these, go straight to create_appointment_v2 with "
+                "its ids; no new availability check)")
+    return " (offered over 10 min ago: if they pick one, call check_availability_v2 again first)"
+
+
 def render(ctx: Ctx, now_utc: datetime | None = None, new_ids: set | None = None) -> str:
     now_utc = now_utc or datetime.now(timezone.utc)
     la = now_utc.astimezone(CLINIC_TZ)
@@ -313,7 +362,7 @@ def render(ctx: Ctx, now_utc: datetime | None = None, new_ids: set | None = None
             L.append(f"  [{_when(m.get('created_at'))}] {who}{tag}: {_one_line(m.get('message'), 500)}")
             if id(m) in noted:
                 L.append(f"    (tool data from that turn, for you only, never text it: "
-                         f"{_one_line(noted[id(m)], 900)})")
+                         f"{_one_line(noted[id(m)], 900)}){_offer_age(noted[id(m)], m.get('created_at'), now_utc)}")
     else:
         L.append("- Recent messages: none before these.")
     return "\n".join(L)

@@ -102,7 +102,7 @@ def test_day_emergency_agent_reply_flags_staff_no_second_911(env):
     env.agent.behavior = lambda p, m: agent_result(quiet_hours.EMERGENCY_REPLY)
 
     async def go():
-        await inbound(env, "I want to kill myself")
+        await inbound(env, "I think I'm having a heart attack")     # self-harm: fixed 988 line (test_sms_human_edge)
         return await _tick(env)
     assert run(go()) == "replied"
     assert any("emergency" in r for r in _reasons(env))

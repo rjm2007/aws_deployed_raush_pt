@@ -85,7 +85,11 @@ def test_create_without_full_name_is_refused(monkeypatch):
                                                                "date": "2026-12-15", "time": "09:00"},
                                      Ctx(phone=PHONE), "t"))
     assert out.text.startswith("SAVE CONTACT FIRST")      # UNKNOWN texter: save_contact before any create
-    ctx = Ctx(phone=PHONE, past_count=1)
+    out = asyncio.run(tools.dispatch("create_appointment_v2", {"name": "Existing patient", "clinician_id": 9001,
+                                                               "date": "2026-12-15", "time": "09:00"},
+                                     Ctx(phone=PHONE, past_count=1), "t"))
+    assert out.text.startswith("SAVE CONTACT FIRST")      # H7: past-only patient (no lead) saves a real name first
+    ctx = Ctx(phone=PHONE, upcoming=[{"tebra_appointment_id": "UP1", "patient_name": "Jamie Smsagent"}])
     for name in ("", "Jamie"):
         out = asyncio.run(tools.dispatch("create_appointment_v2", {"name": name, "clinician_id": 9001,
                                                                    "date": "2026-12-15", "time": "09:00"}, ctx, "t"))

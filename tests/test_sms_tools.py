@@ -51,7 +51,7 @@ def test_schemas_have_no_phone_or_lead_id():
 
 
 def test_create_books_on_texter_phone_ignoring_injected_phone_and_lead(fake):
-    ctx = _ctx(past_count=1)   # known patient (an UNKNOWN texter must save_contact first)
+    ctx = _ctx(upcoming=[{"tebra_appointment_id": "UP1", "patient_name": "Test Inboundmp", "date": "2026-11-20", "time": "10:00"}])   # known patient (UNKNOWN / past-only texters must save_contact first, H7)
     seen = []
     real = api.create_appointment_v2
 
@@ -133,7 +133,7 @@ def test_tebra_fault_not_booked_and_needs_staff(fake, monkeypatch):
     async def down(pid, date_s, rid="?"):
         return {"ok": False, "error": "SOAP fault", "rows": []}
     monkeypatch.setattr(api.svc, "live_provider_rows", down)
-    ctx = _ctx(past_count=1)
+    ctx = _ctx(upcoming=[{"tebra_appointment_id": "UP1", "patient_name": "Test Inboundmp"}])
     run(tools.dispatch("create_appointment_v2", CREATE, ctx, "t"))
     out = run(tools.dispatch("create_appointment_v2", {**CREATE, "confirmed": True}, ctx, "t"))
     assert not out.text.startswith("BOOKED") and "Do not say it is booked" in out.text

@@ -199,7 +199,8 @@ def test_night_emergency_911_flag_then_rest_answered_at_8am(env):
     env.clock.t = NIGHT
 
     async def go():
-        await inbound(env, "I want to hurt myself")
+        # medical emergency (self-harm texts now get the fixed 988 line and no AI reply: test_sms_human_edge.py)
+        await inbound(env, "I have crushing chest pain and can't breathe")
         env.clock.advance(16)
         o1 = await pipeline.process_thread(PHONE)
         th = dict(env.db.thread(PHONE))

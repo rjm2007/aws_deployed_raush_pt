@@ -116,7 +116,17 @@ def agent(llm, text="I want you to book an appointment"):
     return run(A.run_agent(PHONE, [{"id": "m9", "message": text}], rid="t", llm=llm, now_utc=NOW))
 
 
-@pytest.mark.parametrize("raw", ONE_QUESTION[:20] + ONE_QUESTION[-12:])
+def _no_nudge(raw: str) -> bool:
+    """Human-edge fix: replies that need the one-time correction (read-back without CONFIRM FIRST, 'no longer
+    available' / 'I'll check' without a tool) get a 2nd call by design: tests/test_sms_human_edge.py."""
+    from app.sms_agent import turn_checks as tc
+    text = A.guard(raw, A._RunState(), C.Ctx(phone=PHONE))[0]
+    # fix round 4 (L8): a time no tool returned / a 'hold' offer gets one correction by design (test_sms_fix4.py)
+    return (tc.nudge_reason(text, False, last_ours=None, confirm_first=set(), tools_run=[]) is None
+            and not tc.unknown_times(text, set()) and not tc.hold_offer(text))
+
+
+@pytest.mark.parametrize("raw", [r for r in ONE_QUESTION[:20] + ONE_QUESTION[-12:] if _no_nudge(r)])
 def test_honest_reply_one_call_unchanged(ctx, raw):
     llm = FakeLLM([say(raw)])
     res = agent(llm)

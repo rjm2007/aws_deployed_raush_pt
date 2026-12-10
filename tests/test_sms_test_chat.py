@@ -281,11 +281,16 @@ def test_every_pretend_tool_no_writes(monkeypatch):
     assert len(r["state"]["pending"]) == 2
 
 
-def test_reschedule_and_cancel_confirmed(monkeypatch):
+def test_reschedule_and_cancel_confirmed(monkeypatch, intent_model):
+    intent_model("confirm")          # intent round: "yes cancel" = the classifier's confirm
     st = _signed_pending("cancel_appointment_v2", {"tebra_appointment_id": "sandbox-visit-1"})
     _llm(monkeypatch, [call("cancel_appointment_v2", tebra_appointment_id="sandbox-visit-1", confirmed=True),
                        say("Your visit is cancelled.")])
-    r = _post(_body("patient_upcoming", texts=["yes cancel"], state=st)).json()
+    hist = [{"role": "user", "text": "cancel my visit", "at": "2026-12-10T09:59"},     # fix round 2: the read-back
+            {"role": "assistant", "text": "Just to confirm, cancel your Saturday, December 12 at 4:00 PM visit?",
+             "at": "2026-12-10T10:00"}]
+    r = _post(_body("patient_upcoming", texts=["yes cancel"], state=st, history=hist,
+                    upcoming_visit={"days_from_now": 2, "time": "16:00"})).json()
     assert r["would_do"][0]["tool"] == "cancel_appointment_v2" and r["replies"] == ["Your visit is cancelled."]
     assert "sandbox-visit-1" in r["state"]["removed"]
 
@@ -308,7 +313,10 @@ def test_late_visit_blocked(monkeypatch):
     st = _signed_pending("cancel_appointment_v2", {"tebra_appointment_id": "sandbox-visit-1"})
     _llm(monkeypatch, [call("cancel_appointment_v2", tebra_appointment_id="sandbox-visit-1", confirmed=True),
                        say("Changes within 12 hours aren't permitted. Keep it, or have the front desk help?")])
-    r = _post(_body("patient_upcoming", texts=["please cancel my visit"], state=st,
+    hist = [{"role": "user", "text": "please cancel my visit", "at": "2026-12-10T09:59"},
+            {"role": "assistant", "text": "Just to confirm, cancel your Thursday, December 10 at 3:00 PM visit?",
+             "at": "2026-12-10T10:00"}]
+    r = _post(_body("patient_upcoming", texts=["yes"], state=st, history=hist,
                     upcoming_visit={"days_from_now": 0, "time": "15:00"})).json()
     assert r["would_do"] == [] and r["state"]["pending"]          # nothing done, pending not used up
     assert fake_text(r) == "LATE CHANGE"
@@ -567,11 +575,14 @@ def test_t6_pending_expires_after_ttl(monkeypatch):
     _llm(monkeypatch, [call("create_appointment_v2", **args), say("Shall I book?")])
     st = _post(_body("lead_intro_sent", texts=["tue 9"])).json()["state"]
     assert st["pending"] and len(st["pending"][0]) == 2
+    rb = [{"role": "user", "text": "tue 9", "at": "2026-12-10T10:00"},
+          {"role": "assistant", "text": "I can book Tuesday, December 15 at 9:00 AM with Test One at Laguna Niguel. "
+                                        "Shall I book it?", "at": "2026-12-10T10:00:30"}]
     _llm(monkeypatch, [call("create_appointment_v2", confirmed=True, **args), say("Shall I book?")])
-    late = _post(_body("lead_intro_sent", texts=["yes"], clock="2026-12-10T10:11", state=st)).json()
+    late = _post(_body("lead_intro_sent", texts=["yes"], clock="2026-12-10T10:11", state=st, history=rb)).json()
     assert late["would_do"] == [] and late["state"]["pending"]          # 11 min later: new read-back
     _llm(monkeypatch, [call("create_appointment_v2", confirmed=True, **args), say("Booked.")])
-    ok = _post(_body("lead_intro_sent", texts=["yes"], clock="2026-12-10T10:09", state=st)).json()
+    ok = _post(_body("lead_intro_sent", texts=["yes"], clock="2026-12-10T10:09", state=st, history=rb)).json()
     assert ok["would_do"][0]["tool"] == "create_appointment_v2"          # 9 min later: still good
     now = datetime(2026, 12, 10, 18, 0, tzinfo=timezone.utc)
     pend: dict = {}
@@ -596,3 +607,17 @@ def test_t9_opted_out_strict_bool():
     assert sandbox.clean_state({"opted_out": "false", "do_not_call": 1})["opted_out"] is False
     assert sandbox.clean_state({"opted_out": "false", "do_not_call": 1})["do_not_call"] is False
     assert sandbox.clean_state({"opted_out": True})["opted_out"] is True
+
+
+INTENT_RB = "I can book Thursday, December 10 at 11:30 AM with Bailey at Laguna Niguel. Shall I book it?"
+
+
+# ═══ sandbox: classifier cost in usage + note ═══
+def test_sandbox_meters_intent(monkeypatch, intent_model):
+    fake = intent_model("decline")
+    _llm(monkeypatch, [say("No problem, nothing is booked. Would you like a different day or time?")])
+    hist = [{"role": "user", "text": "yes", "at": "2026-12-10T09:59"},
+            {"role": "assistant", "text": INTENT_RB, "at": "2026-12-10T10:00"}]
+    r = _post(_body("lead_intro_sent", texts=["it's all good"], history=hist)).json()
+    assert len(fake.calls) == 1 and r["intent"]["intent"] == "decline" and r["intent"]["source"] == "model"
+    assert r["usage"]["input_tokens"] >= 300 and "Yes/no check (model): decline" in r["gate"]["note"]

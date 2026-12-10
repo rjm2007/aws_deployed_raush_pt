@@ -34,6 +34,8 @@ FastAPI backend + background schedulers for the Rausch PT voice/SMS agents. Depl
 | `SMS_RATE_MAX_PER_2MIN` / `SMS_RATE_MAX_PER_DAY` | `15` / `40` | Inbound texts per phone; over → no AI reply + needs-staff flag (a 2-min burst of short texts ≤320 chars total is one message, never limited) |
 | `SMS_OWN_KEYWORD_REPLIES` | `0` | `1` = we send the STOP/START/HELP confirmation ourselves. Keep `0` while Twilio Advanced Opt-Out (default on) answers them, else the texter gets two |
 | `SMS_AGENT_MODEL` / `SMS_SUMMARY_MODEL` | `gpt-5.6-luna` / `gpt-5.6-luna` | Chat model (luna chosen Dec 10 after real-model runs) / background summary model |
+| `SMS_SAFETY_CLASSIFIER` | `1` | `0` = no model self-harm check (regex only). On: risky texts get one cheap SMS_SUMMARY_MODEL call (~1 s, 4 s timeout, fail-safe) |
+| `SMS_INTENT_CLASSIFIER` | `1` | `0` = no model yes / no check (only exact 'yes' / 'ok' / 👍 ... count as a yes). On: a reply to our pending read-back gets one cheap call (`SMS_INTENT_MODEL`, default the summary model; ~5 s timeout + 1 retry, `SMS_INTENT_CONCURRENCY` 4, fail-safe = no write) |
 | `OPENAI_API_KEY` | empty | Comes from the client later. Empty → no AI: texts held + needs-staff ("AI off"); app still starts |
 | `SMS_TEST_KEY` | empty | Dashboard SMS test chat (`POST /api/v1/sms/test-chat/reply`, sandbox, sends/writes nothing). Empty or < 16 chars = route 404 (off). Same value must be in the dashboard container env (proxy sends it as `X-SMS-Test-Key`) |
 | `SMS_PAUSE_CALL_MINUTES` | `30` | `scheduler_leads.py` skips a lead whose phone texted us within N min (0 = off) |

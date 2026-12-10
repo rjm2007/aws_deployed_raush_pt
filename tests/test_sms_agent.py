@@ -64,7 +64,7 @@ def test_tool_then_reply(ctx, tool_log):
     assert res.reply.startswith("I have Tuesday") and not res.no_reply and res.tools == ["check_availability_v2"]
     assert not res.side_effects and res.error is None
     second = llm.calls[1]["messages"]
-    assert second[0]["role"] == "system" and second[1]["role"] == "user" and second[1]["content"].endswith("\n" + MSG[0]["message"])
+    assert second[0]["role"] == "system" and second[1]["role"] == "user" and ("\n" + MSG[0]["message"] + "\n") in second[1]["content"] + "\n"
     assert second[2]["tool_calls"][0]["function"]["name"] == "check_availability_v2"
     assert second[3]["role"] == "tool" and second[3]["content"].startswith("Options")
     assert llm.calls[0]["tools"] == T.TOOL_NAMES
@@ -139,8 +139,13 @@ def test_booked_claim_blocked_after_failed_create(ctx, tool_log):
 def test_booked_claim_ok_with_booked_result(ctx, tool_log):
     _, replies = tool_log
     replies["create_appointment_v2"] = "BOOKED: Evaluation with Sarah Young on Tuesday. [ids (do not text these): x]"
-    res = agent(FakeLLM([call("create_appointment_v2", confirmed=True),
-                         say("You're booked for Tuesday, December 15 at 9:00 AM with Sarah at Dana Point. Anything else I can help with?")]))
+    # fix round 2 (F1): a confirmed write needs our read-back right before a clear yes
+    ctx.recent = [{"id": "o1", "direction": "outbound", "message": "I can book Tuesday, December 15 at 9:00 AM with "
+                   "Sarah at Dana Point. Shall I book it?", "created_at": "2026-12-09T17:59:00+00:00"}]
+    res = agent(FakeLLM([call("create_appointment_v2", confirmed=True, date="2026-12-15", time="09:00",
+                              location="Dana Point"),
+                         say("You're booked for Tuesday, December 15 at 9:00 AM with Sarah at Dana Point. Anything else I can help with?")]),
+                [dict(MSG[0], message="yes")])
     assert res.reply.startswith("You're booked") and res.side_effects and res.needs_staff is None
 
 
@@ -274,7 +279,8 @@ def test_prompt_renders_with_facts_and_tool_names():
 
 def test_two_run_booking_through_real_tools(fake, monkeypatch):
     from tests.test_inbound_v2 import CALLER
-    c = C.Ctx(phone=CALLER, past_count=1)     # a known (past) patient: create needs no save_contact first
+    # a known patient (upcoming visit): create needs no save_contact first (H7: past-only patients must save first)
+    c = C.Ctx(phone=CALLER, upcoming=[{"tebra_appointment_id": "UP1", "patient_name": "Test Inboundmp", "date": "2026-11-20", "time": "10:00"}])
 
     async def build(phone, rid="?", now_utc=None):
         return c
@@ -288,6 +294,7 @@ def test_two_run_booking_through_real_tools(fake, monkeypatch):
     assert r1.reply.endswith("Shall I book it?") and not r1.side_effects and not fake["creates"]
     tool_texts = [m["content"] for m in run1.calls[2]["messages"] if m["role"] == "tool"]
     assert tool_texts[1].startswith("CONFIRM FIRST") and "caller" not in " ".join(tool_texts).lower()
+    c.recent = [{"id": "o1", "direction": "outbound", "message": r1.reply, "created_at": NOW.isoformat()}]   # stored reply
     run2 = FakeLLM([call("create_appointment_v2", **args, confirmed=True),
                     say("You're booked with Sarah on Tuesday, November 10 at 9:00 AM at Dana Point. Anything else?")])
     r2 = run(A.run_agent(CALLER, [dict(MSG[0], message="yes")], rid="t", llm=run2, now_utc=NOW))

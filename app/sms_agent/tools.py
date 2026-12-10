@@ -13,6 +13,7 @@ No call.id -> booking confirmation texts go out right away (no end-of-call webho
 
 from __future__ import annotations
 
+import contextvars
 import importlib
 import json
 import re
@@ -31,6 +32,7 @@ from app.utils.log_safe import mask_phone
 from app.utils.names import clean_person_name
 
 from app.sms_agent.context import PHONE_LEAD_COLS, Ctx, is_placeholder
+from app.sms_agent.turn_checks import foreign_script
 
 try:                                     # E-A owns flags.py (R10); never block a reply on a missing helper
     from app.sms_agent.flags import flag_lock, merge_staff_reason
@@ -44,6 +46,39 @@ except ImportError:                      # pragma: no cover - old build
         return contextlib.nullcontext()
 
 PLACEHOLDER_NAME_PREFIX = getattr(db_leads, "PLACEHOLDER_NAME_PREFIX", "Unknown texter ***")
+
+
+# ─── M1 (Dec 10): SMS offers must not expire a minute later ───────────────────
+# Voice offers start at now + BOOKING_LEAD_MINUTES; a texter answers minutes later, so the first offer was gone at
+# the next text ("11:00 offered at 10:00, gone at 10:01"). SMS availability checks offer from now + lead + 15 min, so
+# an offer is still bookable for ~15 min (the create call keeps the normal lead + live Tebra check). Done with a
+# ContextVar read by a wrapper on booking_v2_service.open_slots: unset (every voice request) = unchanged.
+SMS_OFFER_EXTRA_LEAD_MINUTES = 15
+SMS_OFFER_EXTRA_LEAD: contextvars.ContextVar[int] = contextvars.ContextVar("sms_offer_extra_lead", default=0)
+_SLOT_HOOK: dict = {}
+
+
+def _install_slot_hook() -> None:
+    """Idempotent: does nothing when the current svc.open_slots (or anything it wraps) is already this hook."""
+    from app.core.config import BOOKING_LEAD_MINUTES
+    from app.services import booking_v2_service as svc
+    f = svc.open_slots
+    while f is not None:
+        if getattr(f, "_sms_slot_hook", False):
+            return
+        f = getattr(f, "__wrapped__", None)
+    orig = svc.open_slots
+
+    def open_slots(*a, **kw):
+        extra = SMS_OFFER_EXTRA_LEAD.get()
+        if extra:
+            kw["lead_minutes"] = int(kw.get("lead_minutes", BOOKING_LEAD_MINUTES)) + extra
+        return orig(*a, **kw)
+
+    open_slots.__wrapped__ = orig
+    open_slots._sms_slot_hook = True
+    svc.open_slots = open_slots
+    _SLOT_HOOK["open_slots"] = open_slots
 
 
 @dataclass
@@ -331,6 +366,66 @@ SAVE_FIRST_TEXT = ("SAVE CONTACT FIRST: nothing was booked. Ask for their first 
                    "save_contact, then call create_appointment_v2 again without confirmed.")
 NEED_NAME_TEXT = ("NEED NAME: nothing was booked. Ask for the patient's first and last name (one question), then call "
                   "create_appointment_v2 again without confirmed.")
+BAD_NAME_TEXT = ("NEED REAL NAME: nothing was booked. That is not a person's name. Ask them once for their first and "
+                 "last name, call save_contact with it, then call create_appointment_v2 again without confirmed. "
+                 "Never book under a made-up or placeholder name.")
+# H7: words that are never a person's name (a past-only patient was booked as "Existing patient")
+_PLACEHOLDER_WORDS = {"existing", "patient", "new", "unknown", "texter", "customer", "client", "lead", "person",
+                      "user", "caller", "test", "n/a", "none", "no", "valued", "dear", "one", "two", "three", "four",
+                      "1st", "2nd", "3rd", "null", "anonymous", "placeholder", "returning",
+                      "the", "a", "mr", "mrs", "ms", "dr", "sir", "maam", "guest", "friend", "self", "me", "myself",
+                      "member", "visitor", "someone", "somebody", "name", "first", "last", "unknown."}
+
+
+# words that never appear in a real name ("[name not provided]", "Name TBD", "No Name")
+# ("na" alone is NOT here: "Na Kim" / "Lee Na" are real names; only "N/A" is refused, fix round 2 F8)
+_NOT_A_NAME = {"provided", "tbd", "pending", "missing", "null", "none", "unknown", "placeholder", "n/a",
+               "texter", "notprovided", "anonymous"}
+# well-known stand-in names (fix round 2 F8)
+_FAKE_FULL_NAMES = {"john doe", "jane doe", "john q public", "jane q public", "joe bloggs", "john smith doe",
+                    "first last", "firstname lastname", "first name last name", "test test", "no name", "your name",
+                    "full name", "patient name", "valued customer", "dear patient", "dear customer"}
+
+
+def bad_booking_name(name) -> bool:
+    """True for a name we must never book under: empty, one word, a placeholder ("Existing patient", "Patient",
+    "Unknown texter ***1234", "New client") or no letters."""
+    full = " ".join(str(name or "").split())
+    if not full or full.startswith(PLACEHOLDER_NAME_PREFIX) or full.startswith("Text from ***"):
+        return True
+    parts = [p.strip(".,").lower() for p in full.split() if p.strip(".,")]
+    if len(parts) < 2:
+        return True
+    # every part must look like a name word: letters (any alphabet) with ' - . inside; "[name", "123", "x@y" are not
+    if any(not re.fullmatch(r"[^\W\d_](?:[^\W\d_]|['’.-])*", p) for p in parts):
+        return True
+    if any(p in _NOT_A_NAME for p in parts) or " ".join(parts) in _FAKE_FULL_NAMES:
+        return True
+    return all(p in _PLACEHOLDER_WORDS for p in parts) or (
+        parts[0] in _PLACEHOLDER_WORDS and parts[-1] in _PLACEHOLDER_WORDS)
+
+
+def create_precheck(ctx: Ctx, a: dict):
+    """Shared by the real wrapper and the sandbox (H7). -> ToolOut to answer with, or None to go on (a["name"] may
+    be filled with the lead's full name on file).
+      - no lead on this number and no upcoming visit (a new texter OR a past-only patient): the contact must be
+        saved first (save_contact with the first + last name the texter typed)
+      - no full name sent: the active lead's full name on file (first name matches), else ask
+      - a placeholder / one-word name ("Existing patient", "Patient", "Unknown"): never booked"""
+    if not ctx.leads and not ctx.upcoming:
+        return ToolOut(SAVE_FIRST_TEXT)
+    if _name_key(a.get("name")) is None:
+        full = booking_name_on_file(ctx, a.get("name"))
+        if not full:
+            return ToolOut(NEED_NAME_TEXT)
+        a["name"] = full
+    if foreign_script(a.get("name")):
+        return ToolOut(LATIN_NAME_TEXT)
+    if bad_booking_name(a.get("name")):
+        return ToolOut(BAD_NAME_TEXT)
+    return None
+
+
 UNKNOWN_ID_TEXT = ("NOT FOUND: that visit id isn't one of this texter's visits. Call lookup_visits with their first and "
                    "last name first, then use the tebra_appointment_id from its ids tag.")
 
@@ -427,19 +522,18 @@ async def _booking_tool(name: str, args: dict, ctx: Ctx, rid: str) -> ToolOut:
         for key, col in (("location", "preferred_location"), ("service", "service_of_interest")):
             if lead.get(col):
                 a.setdefault(key, lead[col])   # lead fills gaps; no lead_id is sent (inbound wording)
-        text = await call_endpoint(v2.check_availability_v2, name, a, ctx.phone)
+        _install_slot_hook()
+        tok = SMS_OFFER_EXTRA_LEAD.set(SMS_OFFER_EXTRA_LEAD_MINUTES)
+        try:
+            text = await call_endpoint(v2.check_availability_v2, name, a, ctx.phone)
+        finally:
+            SMS_OFFER_EXTRA_LEAD.reset(tok)
     elif name == "create_appointment_v2":
-        if not ctx.leads and not ctx.upcoming and not ctx.past_count:
-            # UNKNOWN texter: the contact must exist first (a real-model run booked under an invented name)
-            return ToolOut(SAVE_FIRST_TEXT)
-        if _name_key(a.get("name")) is None:
-            # CONTEXT only shows a lead's FIRST name, so the model sends "Jamie" / "" for a known lead: book under
-            # the lead's full name on file when the first name matches. No full name anywhere -> ask (a real-model
-            # run booked an UNKNOWN texter with name="" otherwise).
-            full = booking_name_on_file(ctx, a.get("name"))
-            if not full:
-                return ToolOut(NEED_NAME_TEXT)
-            a["name"] = full
+        # UNKNOWN texter / past-only patient: save the contact first; known lead: the full name on file; never a
+        # placeholder name (H7). CONTEXT only shows a lead's FIRST name, so the model sends "Jamie" / "".
+        pre = create_precheck(ctx, a)
+        if pre is not None:
+            return pre
         lid = lead_for_booking(ctx, a.get("name"))
         if lid:
             a["lead_id"] = lid          # booking updates the lead (booked) — only for the lead's own name
@@ -517,11 +611,32 @@ async def _phone_leads(ctx: Ctx) -> list[dict]:
         return []
 
 
+LATIN_NAME_TEXT = ("NEED LATIN SPELLING: nothing was saved or booked. Ask them once to type their first and last name in "
+                   "English letters, as on their ID or insurance card (if they already sent it in English letters, use "
+                   "only that part). Then call save_contact / create_appointment_v2 again with it.")
+SAVE_NAME_TEXT = "I need their first and last name to save the contact. Ask for the missing part, then call again."
+SAVE_BAD_NAME_TEXT = ("That is not a person's name. Ask them once for their first and last name (never guess one), "
+                      "then call save_contact again.")
+
+
+def save_name_problem(full: str) -> str | None:
+    """Shared by the real save_contact and the sandbox (H7). Non-Latin letters (kanji, Cyrillic ...) -> ask once for
+    the spelling in English letters (Tebra / the front desk need it; fix round 2 F10)."""
+    if foreign_script(full):
+        return LATIN_NAME_TEXT
+    if len(full.split()) < 2:
+        return SAVE_NAME_TEXT
+    if bad_booking_name(full):
+        return SAVE_BAD_NAME_TEXT
+    return None
+
+
 async def save_contact(args: dict, ctx: Ctx, rid: str) -> ToolOut:
     a = _clean_args(args)
     full = " ".join(str(a.get("full_name") or "").split())
-    if len(full.split()) < 2:
-        return ToolOut("I need their first and last name to save the contact. Ask for the missing part, then call again.")
+    problem = save_name_problem(full)
+    if problem:
+        return ToolOut(problem)
     # idempotent: same phone + same name -> the existing lead
     existing = await _phone_leads(ctx)
     same = [l for l in existing if not is_placeholder(l)

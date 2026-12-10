@@ -17,6 +17,7 @@ Messages use the OpenAI chat format (system / user / assistant with tool_calls /
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
 from typing import Any, Callable, Protocol
@@ -86,7 +87,7 @@ class OpenAILLM:
         if tools:
             kw["tools"] = tools
             kw["parallel_tool_calls"] = False          # prompt rule: one tool at a time
-        effort = reasoning_effort_for(model, bool(tools), self._effort)
+        effort = EFFORT_OVERRIDE.get() or reasoning_effort_for(model, bool(tools), self._effort)
         if effort:
             kw["reasoning_effort"] = effort
         try:
@@ -106,6 +107,8 @@ class OpenAILLM:
 
 
 _CACHED: dict[str, Any] = {}
+# set only around the self-harm classifier call (safety.classify): "none" = fastest answer, no reasoning
+EFFORT_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar("sms_effort_override", default=None)
 
 
 def get_llm() -> LLM | None:
@@ -122,6 +125,10 @@ def get_llm() -> LLM | None:
         return None
     _CACHED.update(key=key, llm=llm)
     return llm
+
+
+# the original getter (sims patch get_llm with a FakeLLM; the safety classifier must never eat those scripts)
+_REAL_GET_LLM = get_llm
 
 
 Step = dict | Callable[[list[dict], list[dict] | None], dict] | BaseException
