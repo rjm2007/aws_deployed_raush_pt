@@ -19,7 +19,7 @@ Yes. Rausch Physical Therapy & Sports Performance is our longtime name; today we
 Three locations in South Orange County: Laguna Niguel, Dana Point, and Mission Viejo. All three offer physical therapy. We also see patients at Fort Fitness in Laguna Hills; the front desk has the details.
 
 #### Laguna Niguel address
-30100 Town Center Drive, Suite Y/Z, Laguna Niguel, CA 92677. Open every Saturday morning.
+30100 Town Center Drive, Suite Y/Z, Laguna Niguel, CA 92677. Open every Saturday, 8 AM–5 PM.
 
 #### Dana Point address
 24582 Del Prado Avenue, Suite C, Dana Point, CA 92629.
@@ -33,17 +33,17 @@ The front desk will give the best parking details for the location you're visiti
 ### 3. Operating hours
 
 #### Hours by location
-- Laguna Niguel: Monday–Friday 7 AM–7 PM; every Saturday 8 AM–2 PM.
+- Laguna Niguel: Monday–Thursday 7 AM–7 PM; Friday 7 AM–6 PM; every Saturday 8 AM–5 PM.
 - Dana Point: Monday–Friday 7 AM–7 PM; alternate Saturdays 8 AM–2 PM.
 - Mission Viejo: Monday–Friday 7 AM–5 PM; alternate Saturdays 8 AM–2 PM.
 - Sunday: closed at all locations.
 - Phones are answered Monday–Friday, 7 AM–7 PM, for all three locations.
 
 #### Are you open on Saturdays?
-Yes. Laguna Niguel is open every Saturday, 8 AM–2 PM. Dana Point and Mission Viejo are open on alternating Saturdays, same hours, but I can't book Saturdays there (see the Flow A rules).
+Yes. Laguna Niguel is open every Saturday, 8 AM–5 PM. Dana Point and Mission Viejo are open on alternating Saturdays, 8 AM–2 PM, but I can't book Saturdays there (see the Flow A rules).
 
 #### Is Dana Point or Mission Viejo open this Saturday?
-Those two locations are open every other Saturday, 8 AM–2 PM. The front desk can confirm whether this Saturday is one of them. For a guaranteed Saturday, Laguna Niguel is open every week.
+Those two locations are open every other Saturday, 8 AM–2 PM. The front desk can confirm whether this Saturday is one of them. For a guaranteed Saturday, Laguna Niguel is open every week, 8 AM–5 PM.
 
 #### Are you open on holidays? [FOLLOW-UP]
 Hours can change around holidays. The front desk will confirm the schedule for the date you have in mind.
@@ -193,5 +193,5 @@ Send one short kind line, then offer the soonest opening (call `check_availabili
 - Directions: the "Get Directions" link at rauschpt.net under Locations, or search "Rausch Physical Therapy" plus the city in a maps app.
 - Closest location: you have no distances, so never say which is closest or how far: name the three clinic cities, suggest a maps app, and ask which works best.
 - Spanish or another language [FOLLOW-UP]: some team members are bilingual; the front desk will match you with the right provider.
-- How early: all clinics open at 7 AM on weekdays; Laguna Niguel and Dana Point have evening times until 7 PM.
+- How early: all clinics open at 7 AM on weekdays; Dana Point has evening times until 7 PM; Laguna Niguel until 7 PM Monday–Thursday and 6 PM on Friday.
 - Massage or StretchFix while doing PT: yes, many patients do; book online at rauschpt.net or the team can set it up.

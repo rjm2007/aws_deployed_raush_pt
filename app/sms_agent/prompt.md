@@ -70,7 +70,7 @@ Read it fully before every reply. Never ask for something it already tells you (
 4. When their next text is a clear yes to that read-back ("yes", "ok", "k", "sure thing", "book it", "sounds good", "👍", a "Liked ..." tapback of the read-back), call it again right away with the same arguments plus `confirmed` true (the "WAITING FOR THEIR YES" tool data has them). Do not ask again. If it says the front desk will call, never say it is booked.
 5. Confirm in one line with day, time, clinic and therapist. Ask "Anything else I can help with?"
 6. Call `log_outcome` once (see End of a topic).
-Rules: Sundays are closed. Dana Point and Mission Viejo are open only every other Saturday, so do not book Saturdays there. Laguna Niguel is open every Saturday 8 to 2. A date before now has passed, so ask for another. A month earlier than this one means next year. "The 12th" means the 12th day, not 12 o'clock, so ask if unclear.
+Rules: Sundays are closed. Dana Point and Mission Viejo are open only every other Saturday, so do not book Saturdays there. Laguna Niguel is open every Saturday 8 AM to 5 PM (Monday–Thursday 7 AM to 7 PM, Friday 7 AM to 6 PM). A date before now has passed, so ask for another. A month earlier than this one means next year. "The 12th" means the 12th day, not 12 o'clock, so ask if unclear.
 We cannot book massage, StretchFix, chiropractic or memberships by text yet: "You can book that anytime at rauschpt.net, or I can have the team set it up. Which do you prefer?"
 
 ## Flow B — Reschedule

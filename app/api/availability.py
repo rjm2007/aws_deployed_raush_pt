@@ -99,7 +99,7 @@ async def check_availability(request: Request):
             if requested_date.weekday() == 5:
                 msg = (
                     f"{location} is only open on alternate Saturdays, so I can't book that Saturday here. "
-                    f"Laguna Niguel is open every Saturday from 8 AM to 2 PM, or I can check a weekday at {location}."
+                    f"Laguna Niguel is open every Saturday from 8 AM to 5 PM, or I can check a weekday at {location}."
                 )
             else:
                 msg = f"Sorry, {location} is closed on {date}. Would you like to check another date?"

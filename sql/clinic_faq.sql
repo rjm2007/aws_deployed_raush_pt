@@ -34,7 +34,7 @@ insert into public.clinic_faq (category, question, answer, follow_up) values
   ('General clinic information', 'Is this the same place as Rausch Physical Therapy and Sports Performance?', 'Yes. Rausch Physical Therapy & Sports Performance is our longtime name; today we go by Rausch PT & Wellness.', false),
   ('General clinic information', 'Do you have a website?', 'Yes, rauschpt.net. You can see the team, pricing, and accepted insurance there, and book appointments online anytime.', false),
   ('Locations and directions', 'Where are you located?', 'Three locations in South Orange County: Laguna Niguel, Dana Point, and Mission Viejo. All three offer physical therapy.', false),
-  ('Locations and directions', 'Laguna Niguel address', '30100 Town Center Drive, Suite Y/Z, Laguna Niguel, CA 92677. Open every Saturday morning.
+  ('Locations and directions', 'Laguna Niguel address', '30100 Town Center Drive, Suite Y/Z, Laguna Niguel, CA 92677. Open every Saturday, 8 AM–5 PM.
 Email: info@rauschpt.net. Fax: (949) 276-5403.', false),
   ('Locations and directions', 'Dana Point address', '24582 Del Prado Avenue, Suite C, Dana Point, CA 92629.
 Email: infoDP@rauschpt.net. Fax: (949) 443-0721.', false),
@@ -44,15 +44,15 @@ Email: infoMV@rauschpt.net. Fax: (949) 245-7544.', false),
   ('Locations and directions', 'Is there parking?', 'The front desk will give the best parking details for the location you''re visiting.', true),
   ('Locations and directions', 'Is the clinic wheelchair accessible?', 'The front desk will walk you through access at your location so you get accurate details.', true),
   ('Locations and directions', 'Can you send me directions?', 'Each location has a "Get Directions" link at rauschpt.net under Locations, or search "Rausch Physical Therapy" plus the city name in your maps app.', false),
-  ('Operating hours', 'Hours by location', 'Laguna Niguel: Monday–Friday 7 AM–7 PM; every Saturday 8 AM–2 PM.
+  ('Operating hours', 'Hours by location', 'Laguna Niguel: Monday–Thursday 7 AM–7 PM; Friday 7 AM–6 PM; every Saturday 8 AM–5 PM.
 - Dana Point: Monday–Friday 7 AM–7 PM; alternate Saturdays 8 AM–2 PM.
 - Mission Viejo: Monday–Friday 7 AM–5 PM; alternate Saturdays 8 AM–2 PM.
 - Sunday: closed at all locations.
 - Phones are answered Monday–Friday, 7 AM–7 PM, for all three locations.', false),
-  ('Operating hours', 'Are you open on Saturdays?', 'Yes. Laguna Niguel is open every Saturday, 8 AM–2 PM. Dana Point and Mission Viejo are open on alternating Saturdays, same hours, so check availability when booking.', false),
-  ('Operating hours', 'Is Dana Point or Mission Viejo open this Saturday?', 'Those two locations are open every other Saturday, 8 AM–2 PM. The front desk can confirm whether this Saturday is one of them. For a guaranteed Saturday, Laguna Niguel is open every week.', true),
+  ('Operating hours', 'Are you open on Saturdays?', 'Yes. Laguna Niguel is open every Saturday, 8 AM–5 PM. Dana Point and Mission Viejo are open on alternating Saturdays, 8 AM–2 PM, so check availability when booking.', false),
+  ('Operating hours', 'Is Dana Point or Mission Viejo open this Saturday?', 'Those two locations are open every other Saturday, 8 AM–2 PM. The front desk can confirm whether this Saturday is one of them. For a guaranteed Saturday, Laguna Niguel is open every week, 8 AM–5 PM.', true),
   ('Operating hours', 'Are you open on Sundays?', 'Closed on Sundays at all locations. You can still book online anytime at rauschpt.net, or call back Monday starting at 7 AM.', false),
-  ('Operating hours', 'How early can I come in before work?', 'All three clinics open at 7 AM on weekdays. Laguna Niguel and Dana Point also have evening appointments until 7 PM.', false),
+  ('Operating hours', 'How early can I come in before work?', 'All three clinics open at 7 AM on weekdays. Dana Point has evening appointments until 7 PM; Laguna Niguel until 7 PM Monday–Thursday and 6 PM on Friday.', false),
   ('Operating hours', 'Are you open on holidays?', 'Hours can change around holidays. The front desk will confirm the schedule for the date you have in mind.', true),
   ('Operating hours', 'How do I reach someone after hours?', 'Phones are answered Monday–Friday, 7 AM–7 PM. Outside those hours, book or request an appointment online at rauschpt.net, or email the location you visit and the team will get back to you. For a medical emergency, hang up and call 911.', false),
   ('Our team', 'Physical therapists — Laguna Niguel', 'Dr. Danielle S. — Clinical Director, Pelvic Health & Orthopedic Specialist — pelvic health, orthopedics, active adults.

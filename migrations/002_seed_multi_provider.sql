@@ -76,12 +76,13 @@ insert into public.clinician_services (tebra_provider_id, tebra_location_id, ser
 on conflict do nothing;
 
 -- ─── Weekly hours = clinic opening hours ─────────────────────────────────────
--- LN Mon-Fri 7-19 + Sat 8-14 ; DP Mon-Fri 7-19 ; MV Mon-Fri 7-17 (DP/MV Saturdays not bookable).
+-- LN Mon-Thu 7-19 + Fri 7-18 + Sat 8-17 (final, Dec 18 2026; see 012) ; DP Mon-Fri 7-19 ; MV Mon-Fri 7-17 (DP/MV Saturdays not bookable).
 -- Days replaced by a DEMO split shift (further down) are skipped here.
 insert into public.clinician_hours (tebra_provider_id, tebra_location_id, weekday, start_time, end_time)
 select p.id, p.loc, d.wd,
        case when d.wd = 5 then time '08:00' else time '07:00' end,
-       case when d.wd = 5 then time '14:00' when p.loc = 29 then time '17:00' else time '19:00' end
+       case when d.wd = 5 then time '17:00' when p.loc = 1 and d.wd = 4 then time '18:00'
+            when p.loc = 29 then time '17:00' else time '19:00' end
 from (values
         (3708, 1), (4138, 1), (4919, 1), (5490, 1), (5875, 1), (6018, 1), (4918, 1),
         (5776, 1), (4917, 1), (2628, 1), (5665, 1), (6199, 1), (6200, 1),

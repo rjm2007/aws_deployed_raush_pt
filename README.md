@@ -73,8 +73,9 @@ Use these strings in the `service` field:
 
 Slots are **30 minutes** where the schedule allows; exact open windows are enforced in **`check-availability`** (Tebra + `time_utils`). By location:
 
-- **Laguna Niguel / Dana Point:** Mon–Fri 7:00 AM–7:00 PM, Sat 7:00 AM–1:30 PM, Sun closed  
-- **Mission Viejo:** Mon–Fri 7:00 AM–5:00 PM, Sat–Sun closed  
+- **Laguna Niguel:** Mon–Thu 7:00 AM–7:00 PM, Fri 7:00 AM–6:00 PM, Sat 8:00 AM–5:00 PM, Sun closed (final, Dec 18 2026)  
+- **Dana Point:** Mon–Fri 7:00 AM–7:00 PM; alternate Saturdays 8 AM–2 PM (not bookable by the agents), Sun closed  
+- **Mission Viejo:** Mon–Fri 7:00 AM–5:00 PM; alternate Saturdays 8 AM–2 PM (not bookable by the agents), Sun closed  
 - **Fort Fitness - Laguna Hills:** Mon–Thu 8:00 AM–5:00 PM, Fri–Sat 8:00 AM–1:00 PM, Sun closed  
 
 > **IST note:** US Pacific vs India is roughly **+12:30** (DST shifts twice a year).

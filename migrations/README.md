@@ -15,6 +15,7 @@ Every file is idempotent, so running it twice is safe.
 | `007_staff_users.sql` | **AWS Postgres only.** `staff_users` (dashboard login, bcrypt hash) — replaces Supabase auth.users; filled by `ops/db/export_staff.py` |
 | `008_roles.sql` | **AWS Postgres only.** `app_rw` least-privilege login role; password from env `APP_RW_PASSWORD` (psql). Order + scripts: `ops/db/README.md` |
 | `011_sms_agent.sql` | **Not applied yet.** Two-way SMS agent: `sms_conversations.status` + `meta`, unique `twilio_sid`; new `sms_threads` (opt-out, needs-staff, summary, debounce). Backend works without it (texts stored, no agent replies) |
+| `012_laguna_niguel_hours.sql` | **Not applied yet.** Laguna Niguel final hours (Dec 18 2026: Mon–Thu 7–19, Fri 7–18, Sat 8–17): `clinician_hours` loc 1 Friday 19:00 rows → 18:00, Saturday 8–14 rows → 8–17; fixes the 5 LN-hours answers in `clinic_faq`. Idempotent |
 | `rls_enable.sql` | **Not applied yet — separate user step.** Enables RLS on every public table + `authenticated` full-access policy; anon loses access. Needs `SUPABASE_SERVICE_ROLE_KEY` in the backend `.env` first (read the header) |
 
 ## How to apply
@@ -43,7 +44,7 @@ Via REST with the anon key: `clinics` = 4 rows, `clinicians` = 22, `visit_types`
 | `clinicians` | Tebra providers. `gender` is female/male/unknown, taken only from website bio pronouns (`gender_source`); never from a first name. `bookable=false` = AI never books them (1 Kevin Rausch, 4387 Kaitlynne Forbes) |
 | `visit_types` | `evaluation` = reason 96, 60 min ; `follow_up` = reason 95, 45 min |
 | `clinician_services` | Who offers which service line where: `physical_therapy` (all bookable clinicians at their clinic) or `pelvic_health` (website-flagged only: 4138 Danielle Simons @ LN, 5955 Analise Richtsmeier @ MV) |
-| `clinician_hours` | Weekly working hours, clinic-local time, weekday 0=Mon..6=Sun. Several rows per day = split shift. Seeded from clinic opening hours + 3 DEMO split shifts |
+| `clinician_hours` | Weekly working hours, clinic-local time, weekday 0=Mon..6=Sun. Several rows per day = split shift. Seeded from clinic opening hours (LN Mon–Thu 7–19, Fri 7–18, Sat 8–17) + 3 DEMO split shifts |
 | `clinician_time_off` | One-off exceptions per date: `off` (whole day if times are null, else that window) or `extra` (extra hours; set `tebra_location_id`) |
 | `tebra_appointments` | Supabase copy of the Tebra calendar, keyed by Tebra appointment ID. `source` = `sync` (sync job) or `ai_booking` (inserted right after an AI booking). `start_at`/`end_at` are timestamptz (UTC); `appt_type` P=patient, O=blocked time |
 | `tebra_sync_log` | One row per sync run: window, row count, ok/error |

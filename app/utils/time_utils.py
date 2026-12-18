@@ -101,7 +101,9 @@ def get_location_hours(date_yyyy_mm_dd: str, location: str,
 
     Times are local clinic time (America/Los_Angeles). Slots are 30-minute intervals.
 
-    Source: client VoiceFAQ (Sep 2026) for Laguna Niguel, Dana Point, Mission Viejo.
+    Source: client VoiceFAQ (Sep 2026) for Dana Point, Mission Viejo.
+    Laguna Niguel: client website, confirmed FINAL by the user Dec 18 2026:
+    Mon–Thu 7 AM–7 PM, Fri 7 AM–6 PM, Sat 8 AM–5 PM, Sun closed.
     Dana Point and Mission Viejo open on *alternate* Saturdays (8 AM–2 PM), but we
     don't know which ones, so Saturdays there are not bookable by the agents.
     Fort Fitness is not in the FAQ; its hours are unchanged (Apr 2026 source).
@@ -120,11 +122,13 @@ def get_location_hours(date_yyyy_mm_dd: str, location: str,
     if weekday == 6:
         return None
 
-    # Laguna Niguel — every Saturday 8 AM–2 PM
+    # Laguna Niguel — Mon–Thu 7 AM–7 PM, Fri 7 AM–6 PM, every Saturday 8 AM–5 PM
     if loc == "Laguna Niguel":
-        if weekday <= 4:
+        if weekday <= 3:
             return (_minutes(7, 0), _minutes(19, 0))
-        return (_minutes(8, 0), _minutes(14, 0))
+        if weekday == 4:
+            return (_minutes(7, 0), _minutes(18, 0))
+        return (_minutes(8, 0), _minutes(17, 0))
 
     # Dana Point — alternate Saturdays only (not bookable, see docstring)
     if loc == "Dana Point":

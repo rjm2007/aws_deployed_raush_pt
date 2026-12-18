@@ -56,7 +56,7 @@
  {
   "category": "Locations and directions",
   "question": "Laguna Niguel address",
-  "answer": "30100 Town Center Drive, Suite Y/Z, Laguna Niguel, CA 92677. Open every Saturday morning.\nEmail: info@rauschpt.net. Fax: (949) 276-5403.",
+  "answer": "30100 Town Center Drive, Suite Y/Z, Laguna Niguel, CA 92677. Open every Saturday, 8 AM\u20135 PM.\nEmail: info@rauschpt.net. Fax: (949) 276-5403.",
   "follow_up": false
  },
  {
@@ -98,19 +98,19 @@
  {
   "category": "Operating hours",
   "question": "Hours by location",
-  "answer": "Laguna Niguel: Monday\u2013Friday 7 AM\u20137 PM; every Saturday 8 AM\u20132 PM.\n- Dana Point: Monday\u2013Friday 7 AM\u20137 PM; alternate Saturdays 8 AM\u20132 PM.\n- Mission Viejo: Monday\u2013Friday 7 AM\u20135 PM; alternate Saturdays 8 AM\u20132 PM.\n- Sunday: closed at all locations.\n- Phones are answered Monday\u2013Friday, 7 AM\u20137 PM, for all three locations.",
+  "answer": "Laguna Niguel: Monday\u2013Thursday 7 AM\u20137 PM; Friday 7 AM\u20136 PM; every Saturday 8 AM\u20135 PM.\n- Dana Point: Monday\u2013Friday 7 AM\u20137 PM; alternate Saturdays 8 AM\u20132 PM.\n- Mission Viejo: Monday\u2013Friday 7 AM\u20135 PM; alternate Saturdays 8 AM\u20132 PM.\n- Sunday: closed at all locations.\n- Phones are answered Monday\u2013Friday, 7 AM\u20137 PM, for all three locations.",
   "follow_up": false
  },
  {
   "category": "Operating hours",
   "question": "Are you open on Saturdays?",
-  "answer": "Yes. Laguna Niguel is open every Saturday, 8 AM\u20132 PM. Dana Point and Mission Viejo are open on alternating Saturdays, same hours, so check availability when booking.",
+  "answer": "Yes. Laguna Niguel is open every Saturday, 8 AM\u20135 PM. Dana Point and Mission Viejo are open on alternating Saturdays, 8 AM\u20132 PM, so check availability when booking.",
   "follow_up": false
  },
  {
   "category": "Operating hours",
   "question": "Is Dana Point or Mission Viejo open this Saturday?",
-  "answer": "Those two locations are open every other Saturday, 8 AM\u20132 PM. The front desk can confirm whether this Saturday is one of them. For a guaranteed Saturday, Laguna Niguel is open every week.",
+  "answer": "Those two locations are open every other Saturday, 8 AM\u20132 PM. The front desk can confirm whether this Saturday is one of them. For a guaranteed Saturday, Laguna Niguel is open every week, 8 AM\u20135 PM.",
   "follow_up": true
  },
  {
@@ -122,7 +122,7 @@
  {
   "category": "Operating hours",
   "question": "How early can I come in before work?",
-  "answer": "All three clinics open at 7 AM on weekdays. Laguna Niguel and Dana Point also have evening appointments until 7 PM.",
+  "answer": "All three clinics open at 7 AM on weekdays. Dana Point has evening appointments until 7 PM; Laguna Niguel until 7 PM Monday\u2013Thursday and 6 PM on Friday.",
   "follow_up": false
  },
  {

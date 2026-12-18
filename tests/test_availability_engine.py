@@ -149,9 +149,10 @@ def test_sunday_holiday_and_past_have_no_slots():
     assert run(all_week, start="2026-11-01", end="2026-11-01") == []                # past (yesterday)
 
 
-def test_saturday_ln_only_8_to_14():
+def test_saturday_ln_only_8_to_17():
+    # LN Saturday 8 AM-5 PM (final hours, Dec 18 2026): last 60-min start 16:00
     t = times(run([hrs(5490, LN, 5, "07:00:00", "19:00:00")], start="2026-11-07", end="2026-11-07"), 5490)
-    assert t[0] == "08:00" and t[-1] == "13:00"
+    assert t[0] == "08:00" and t[-1] == "16:00"
     assert run([hrs(5490, MV, 5, "08:00:00", "14:00:00")], start="2026-11-07", end="2026-11-07",
                location_id=MV, location_label=MV_LABEL) == []
 
