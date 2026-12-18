@@ -660,7 +660,8 @@ async def save_contact(args: dict, ctx: Ctx, rid: str) -> ToolOut:
     if holder and holder.get("id"):
         # G2: the needs-staff stub for this number becomes this person's lead (no duplicate lead)
         # the stub becomes a normal texted-in lead (same as a new save_contact row), not a manual follow-up
-        data = {"full_name": full, "service_of_interest": a.get("service") or "Physical Therapy",
+        # service only when the texter gave one; None also clears an old stub's made-up "Physical Therapy"
+        data = {"full_name": full, "service_of_interest": a.get("service") or None,
                 "notes": ("Texted in (SMS agent). " + notes).strip(),
                 "sms_sent_at": _now_iso(), **queue}
         if _clinic(a.get("location")):
@@ -676,7 +677,7 @@ async def save_contact(args: dict, ctx: Ctx, rid: str) -> ToolOut:
             logger.info("[%s] sms save_contact took over placeholder lead=%s", rid, lead.get("id"))
             return ToolOut("SAVED: contact created. Carry on (do not mention saving).", side_effect=True)
     row = {"full_name": full, "email": "", "phone": ctx.phone, "source_campaign": "sms_inbound",
-           "service_of_interest": a.get("service") or "Physical Therapy",
+           "service_of_interest": a.get("service") or None,     # never made up (NULL = "Not given")
            "preferred_location": _clinic(a.get("location")),
            "sms_sent_at": _now_iso(), "practice_id": SUPABASE_PRACTICE_ID,
            "notes": ("Texted in (SMS agent). " + notes).strip(),
@@ -731,11 +732,12 @@ async def _flag_thread_locked(ctx: Ctx, reason: str | None, rid: str) -> None:
 
 def placeholder_row(phone: str, flag: dict) -> dict:
     """Minimal lead so a needs-staff flag for a texter with no lead shows on the dashboard. Same shape as the
-    pipeline's placeholder (pipeline.flag_staff). manual_follow_up: the outbound caller never picks it."""
+    pipeline's placeholder (pipeline.flag_staff). manual_follow_up: the outbound caller never picks it.
+    No service_of_interest (NULL): the texter never said one."""
     digits = "".join(ch for ch in str(phone or "") if ch.isdigit())
     return {"full_name": PLACEHOLDER_NAME_PREFIX + digits[-4:], "email": "", "phone": phone,
             "source_campaign": "sms_inbound", "queue_status": "manual_follow_up", "lead_outcome": "manual",
-            "service_of_interest": "Physical Therapy", "practice_id": SUPABASE_PRACTICE_ID,
+            "practice_id": SUPABASE_PRACTICE_ID,
             "notes": "Texted in (SMS agent); front desk follow-up needed.",
             "metadata": {"source": "sms_agent", "placeholder": True, "sms_needs_staff": flag}}
 

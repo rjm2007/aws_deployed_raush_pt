@@ -132,10 +132,11 @@ async def _maybe_summarize(phone: str, rid: str) -> None:
 def placeholder_lead_row(phone: str, reason: str, at_iso: str) -> dict:
     """Minimal lead so a needs-staff flag for a texter with no lead reaches the dashboard. Same shape as
     tools.placeholder_row (E-B). queue_status manual_follow_up: scheduler_leads never calls it (pick_leads only
-    reads new / in_progress / follow_up / message_sent); the intro scheduler only reads 'new'."""
+    reads new / in_progress / follow_up / message_sent); the intro scheduler only reads 'new'.
+    No service_of_interest (left NULL): the texter never said one; the dashboard shows "Not given"."""
     return {"full_name": db_leads.PLACEHOLDER_NAME_PREFIX + _digits10(phone)[-4:], "email": "", "phone": phone,
             "source_campaign": "sms_inbound", "queue_status": "manual_follow_up", "lead_outcome": "manual",
-            "service_of_interest": "Physical Therapy", "practice_id": cfg.SUPABASE_PRACTICE_ID,
+            "practice_id": cfg.SUPABASE_PRACTICE_ID,
             "notes": "Texted in (SMS agent); front desk follow-up needed.",
             "metadata": {"source": "sms_agent", "placeholder": True,
                          "sms_needs_staff": {"reason": reason, "at": at_iso, "best_time": None}}}
