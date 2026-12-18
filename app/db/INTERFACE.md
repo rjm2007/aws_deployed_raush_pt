@@ -150,6 +150,7 @@ Opt-out is ALSO copied to `leads.metadata.do_not_text = true`; needs-staff ALSO 
 | function | notes |
 |---|---|
 | `leads.insert_lead(data, rid="?") -> dict \| None` | `save_contact`: `email=''` (NOT NULL), E.164 phone, `source_campaign='sms_inbound'`, `queue_status='message_sent'`, `sms_sent_at=now`. Also the needs-staff PLACEHOLDER lead (`pipeline.ensure_staff_lead` / `tools.placeholder_row`): `full_name='Unknown texter ***1234'`, `queue_status='manual_follow_up'`, `lead_outcome='manual'`, `metadata={source:'sms_agent', placeholder:true, sms_needs_staff}` — never called (not in `fetch_call_candidates` groups) |
+| `leads.set_location_if_empty(lead_id, location, rid="?") -> bool` | SMS agent (`pipeline.remember_location`): ONE `UPDATE ... SET preferred_location WHERE id AND preferred_location IS NULL` (never overwrites). True = a row changed |
 | `leads.find_leads_by_phones(phone_variants, limit=10, columns=COLS_CALLER_LOOKUP)` | new optional `columns` |
 | `call_logs.fetch_recent_for_lead(lead_id, limit=3) -> list[dict]` | newest first: `created_at, outcome, summary (= notes), ended_reason (= call_status)` |
 | `appointments.fetch_past_by_phones(phone_variants, today, limit=5) -> list[dict]` | past visits, newest first, cancelled/rescheduled left out |

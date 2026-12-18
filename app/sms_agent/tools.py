@@ -585,7 +585,9 @@ def _clinic(raw) -> str | None:
     for k, v in _CLINICS.items():
         if k in s:
             return v
-    return None
+    # typos ("laguna nigel", "mission veijo", "dana pt"): one clinic only (Kris feedback, Dec 2026)
+    from app.sms_agent.clinics import clinic_of
+    return clinic_of(raw)
 
 
 def _now_iso() -> str:

@@ -206,6 +206,45 @@ async def _flag_staff_locked(phone: str, lead_id: str | None, reason: str, rid: 
     return target["id"]
 
 
+async def remember_location(phone: str, lead_id: str | None, msgs: list[dict], result, rid: str) -> str | None:
+    """Kris feedback (Dec 2026): the texter named a clinic but the lead showed "Not assigned". After a run, the
+    clinic they named (this run's texts newest first, then this run's tool `location` args, then their older texts;
+    typos ok, two different clinics in one text = skipped) goes into leads.preferred_location of the only lead on the
+    phone (shared phone: only the placeholder) ONLY when it is empty (never overwrites). Never raises.
+    Returns the saved clinic (tests / logs) or None."""
+    try:
+        from app.sms_agent.clinics import pick_location
+        leads = await db_leads.find_leads_by_phones(db_sms.phone_variants(phone), limit=10,
+                                                    columns="id,metadata,preferred_location,updated_at")
+        if not leads:
+            return None
+        if len(leads) == 1:
+            target = leads[0]
+        else:
+            # a shared (family) phone: we can't tell who texted, so only the texter's own stub / thread lead when
+            # it is the placeholder; real people's leads are left alone
+            holders = [l for l in leads if (l.get("metadata") or {}).get("placeholder")]
+            target = next((l for l in holders if l.get("id") == lead_id), holders[0] if holders else None)
+        if target is None or target.get("preferred_location"):
+            return None
+        new_texts = [str(m.get("message") or "") for m in reversed(msgs)]
+        tool_locs = list(getattr(result, "locations", None) or []) if result is not None else []
+        clinic = pick_location(new_texts, tool_locs, [])
+        if clinic is None:
+            older = [str(m.get("message") or "") for m in reversed(await db_sms.recent_messages(phone, limit=20))
+                     if m.get("direction") == "inbound"]
+            clinic = pick_location([], [], older)
+        if clinic is None:
+            return None
+        if await db_leads.set_location_if_empty(target["id"], clinic, rid=rid):
+            logger.info("[%s] sms location saved lead=%s", rid, target["id"])
+            return clinic
+        return None
+    except Exception as e:
+        logger.warning("[%s] sms location save skipped: %s", rid, type(e).__name__)
+        return None
+
+
 def _reply_meta(tools: list, notes) -> dict | None:
     """Reply row meta: tool names + tool_notes (ids / pending CONFIRM FIRST) that the next run reads in CONTEXT."""
     meta = {}
@@ -601,6 +640,7 @@ async def _process(phone: str, rid: str, now_in: datetime | None) -> str:
             return await done("fallback_suppressed")
         await _send(phone, night_line(FALLBACK_TEXT), lead_id=lead_id, intent=outbox.INTENT_AUTO, rid=rid, now_utc=now,
                     before_send=lambda: sms_threads.finish(phone, seq, snapshot, clear_pending=True))
+        await remember_location(phone, lead_id, msgs, None, rid)
         return await done("fallback")
 
     side_effects = bool(getattr(result, "side_effects", False))
@@ -638,6 +678,9 @@ async def _process(phone: str, rid: str, now_in: datetime | None) -> str:
         await _set_opted_out(phone, rid)      # AFTER the short ack, so the ack is not blocked
     elif newer:
         debounce.schedule(phone, now)     # a write happened: the next run answers the newer texts
+    # after the send: a failed send may just have made the placeholder lead (Kris test)
+    th3 = await sms_threads.get(phone) or {}
+    await remember_location(phone, th3.get("lead_id") or lead_id, msgs, result, rid)
     _spawn(_maybe_summarize(phone, rid))
     return out
 

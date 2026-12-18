@@ -63,7 +63,11 @@ class AgentResult:
     tool_notes: str | None = None   # ids / pending CONFIRM FIRST for the NEXT run (stored in the reply's meta)
     writes: list = field(default_factory=list)   # result texts of finished writes this run (BOOKED / RESCHEDULED / ...)
     write_confirm: bool = False     # reply is the code-built confirmation after a timeout / error past a write
+    locations: list = field(default_factory=list)   # `location` args of tool calls run this run (pipeline saves the clinic)
 
+
+# tools whose `location` arg names the clinic the texter wants (pipeline.remember_location saves it on the lead)
+_LOCATION_TOOLS = {"check_availability_v2", "create_appointment_v2", "save_contact"}
 
 # the pipeline / sandbox put an AgentResult here before run_agent so a finished write survives an OUTER timeout
 # (asyncio.wait_for cancels run_agent and its return value is lost; this object is filled as the run goes)
@@ -1145,6 +1149,24 @@ def name_reask(text: str | None, ctx, new_msgs: list[dict]) -> str | None:
     return known_name(ctx, new_msgs)
 
 
+def unsaved_name(ctx, new_msgs: list[dict], tools_run: list) -> str | None:
+    """Kris feedback (Dec 2026): a new texter answered our name question with first + last name in THIS run, and
+    save_contact did not run -> that name (one nudge: save it). Real luna once replied 'Hi Jordan, what would you
+    like help with?' and saved nothing. Pure."""
+    if getattr(ctx, "contact_type", "") not in ("unknown", "patient_past"):
+        return None
+    if any(str(t).split(":", 1)[0] == "save_contact" for t in tools_run or []):
+        return None
+    last = (_last_ours(ctx) or {}).get("message")
+    if not tc.asks_name(last):
+        return None
+    for m in new_msgs:
+        got = tc.name_answer(m.get("message"))
+        if got:
+            return got
+    return None
+
+
 def allowed_times(ctx, new_msgs: list[dict], st: "_RunState") -> set[str]:
     """Times the reply may name: tool results (this run + CONTEXT tool data), their visits, their own texts, our
     earlier texts (offers made from tools). Clinic-hours sentences are skipped by tc.unknown_times."""
@@ -1266,11 +1288,11 @@ async def run_agent(phone: str, new_msgs: list[dict], *, rid: str, llm: LLM | No
                                  {"role": "user", "content": NO_MOVE_NUDGE}]
                     continue
                 if not st.nudged and tools is not None and not staff and not no_reply and text:
-                    nm = name_reask(text, ctx, new_msgs)
+                    nm = name_reask(text, ctx, new_msgs) or unsaved_name(ctx, new_msgs, res.tools)
                     bad_t = [] if nm else tc.unknown_times(text, allowed_times(ctx, new_msgs, st))
                     if nm or bad_t:
                         st.nudged = True
-                        logger.info("[%s] sms agent nudge: %s", rid, "name re-ask" if nm else "time not from a tool")
+                        logger.info("[%s] sms agent nudge: %s", rid, "name not saved / re-ask" if nm else "time not from a tool")
                         fix = NAME_KNOWN_NUDGE.format(name=nm) if nm else TIMES_NUDGE.format(
                             times=", ".join(sorted(set(bad_t))))
                         messages += [{"role": "assistant", "content": out.get("content") or ""},
@@ -1366,6 +1388,8 @@ async def run_agent(phone: str, new_msgs: list[dict], *, rid: str, llm: LLM | No
                     messages.append({"role": "tool", "tool_call_id": c["id"], "content": SAME_RUN_CONFIRM_TEXT})
                     continue
                 tout = await dispatch(name, cargs, ctx, rid)
+                if cargs.get("location") and name in _LOCATION_TOOLS:
+                    res.locations.append(str(cargs["location"])[:80])
                 if auto_confirm_ok(name, cargs, tout.text, ctx, new_msgs, st):
                     # fix round 3 (N4): our last text already read back exactly this and their text is a clear yes ->
                     # the model's missing confirmed=true is done by code (same checks as confirm_problem / same_run_ok)

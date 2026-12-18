@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from app.core.logger import logger
 from app.db import core
-from app.db.core import DBError, eq, in_, lt, lte
+from app.db.core import DBError, eq, in_, is_null, lt, lte
 
 T = "leads"
 
@@ -189,6 +189,21 @@ async def fetch_new_leads(batch_size: int) -> list[dict]:
     except DBError as e:
         logger.warning("new leads fetch failed: %s", e)
         return []
+
+
+async def set_location_if_empty(lead_id: str, location: str, rid: str = "?") -> bool:
+    """SMS agent: preferred_location = location ONLY when it is still empty (one UPDATE ... WHERE preferred_location
+    IS NULL, so an existing value is never overwritten, even by a race). True = a row was updated."""
+    if not lead_id or not location:
+        return False
+    try:
+        rows = await core.update(T, [eq("id", lead_id), is_null("preferred_location")],
+                                 {"preferred_location": location,
+                                  "updated_at": datetime.now(timezone.utc).isoformat()})
+        return bool(rows)
+    except DBError as e:
+        logger.error("[%s] db leads location update failed lead=%s: %s", rid, lead_id, e)
+        return False
 
 
 async def insert_lead(data: dict, rid: str = "?") -> dict | None:
